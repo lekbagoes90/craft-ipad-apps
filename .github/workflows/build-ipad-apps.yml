@@ -22,9 +22,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: photocraft,  app_name: PhotoCraft,  bundle_id: com.craftsuite.photocraft }
-          - { id: vectorcraft, app_name: VectorCraft, bundle_id: com.craftsuite.vectorcraft }
-          - { id: effectcraft, app_name: EffectCraft, bundle_id: com.craftsuite.effectcraft }
+          - { id: figcraft,    app_name: FigCraft,    bundle_id: com.craftsuite.figcraft }
 
     steps:
       - name: Checkout Repository
