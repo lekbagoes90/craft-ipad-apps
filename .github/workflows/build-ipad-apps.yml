@@ -6,8 +6,8 @@ on:
     paths:
       - 'ios-wrapper/**'
       - '.github/workflows/build-ipad-apps.yml'
-  schedule:
-    - cron: '0 4 * * 0'
+  # schedule:
+  #   - cron: '0 4 * * 0'
   workflow_dispatch:
 
 permissions:
@@ -18,22 +18,13 @@ jobs:
     name: Build ${{ matrix.app_name }} (.ipa)
     runs-on: macos-latest
     strategy:
+      max-parallel: 1
       fail-fast: false
       matrix:
         include:
           - { id: photocraft,  app_name: PhotoCraft,  bundle_id: com.craftsuite.photocraft }
           - { id: vectorcraft, app_name: VectorCraft, bundle_id: com.craftsuite.vectorcraft }
-          - { id: designcraft, app_name: DesignCraft, bundle_id: com.craftsuite.designcraft }
-          - { id: lightcraft,  app_name: LightCraft,  bundle_id: com.craftsuite.lightcraft }
-          - { id: filmcraft,   app_name: FilmCraft,   bundle_id: com.craftsuite.filmcraft }
           - { id: effectcraft, app_name: EffectCraft, bundle_id: com.craftsuite.effectcraft }
-          - { id: figcraft,    app_name: FigCraft,    bundle_id: com.craftsuite.figcraft }
-          - { id: wordcraft,   app_name: WordCraft,   bundle_id: com.craftsuite.wordcraft }
-          - { id: gridcraft,   app_name: GridCraft,   bundle_id: com.craftsuite.gridcraft }
-          - { id: deckcraft,   app_name: DeckCraft,   bundle_id: com.craftsuite.deckcraft }
-          - { id: pdfcraft,    app_name: PdfCraft,    bundle_id: com.craftsuite.pdfcraft }
-          - { id: soundcraft,  app_name: SoundCraft,  bundle_id: com.craftsuite.soundcraft }
-          - { id: cadcraft,    app_name: CADCraft,    bundle_id: com.craftsuite.cadcraft }
 
     steps:
       - name: Checkout Repository
