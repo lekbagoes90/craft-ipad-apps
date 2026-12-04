@@ -2,9 +2,43 @@ import UIKit
 import WebKit
 import UniformTypeIdentifiers
 
-final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WKUIDelegate, WKNavigationDelegate {
-    private var webView: WKWebView!
+// MARK: - WKWebView subclass: hardware keyboard support
+
+/// WKWebView khusus yang selalu bisa menjadi first responder dan meneruskan
+/// semua event tombol fisik (Bluetooth keyboard) ke WebKit tanpa tertahan.
+final class CraftWebView: WKWebView {
+    override var canBecomeFirstResponder: Bool { return true }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        super.pressesBegan(presses, with: event)
+    }
+
+    override func pressesChanged(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        super.pressesChanged(presses, with: event)
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        super.pressesEnded(presses, with: event)
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        super.pressesCancelled(presses, with: event)
+    }
+}
+
+final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WKUIDelegate, WKNavigationDelegate, UIGestureRecognizerDelegate {
+    private var webView: CraftWebView!
     private var server: LocalAssetServer?
+    private var currentPort: UInt16?
+    private var urlObservation: NSKeyValueObservation?
+
+    private var didInitialLoad = false
+    private var connectRetryCount = 0
+
+    private enum Keys {
+        static let lastPort = "craft.lastPort"
+        static let lastRelativeURL = "craft.lastRelativeURL"
+    }
 
     override var prefersStatusBarHidden: Bool {
         return true
@@ -14,24 +48,52 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
         return [.all]
     }
 
+    override var canBecomeFirstResponder: Bool { return true }
+
+    // MARK: - Lifecycle
+
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = UIColor(red: 0.11, green: 0.11, blue: 0.12, alpha: 1.0)
         setupWebView()
-        startLocalServerAndLoad()
+        setupObservers()
+
+        // Load HANYA satu kali di sini (bukan di viewWillAppear / didBecomeActive)
+        if !didInitialLoad {
+            didInitialLoad = true
+            startLocalServerAndLoad()
+        }
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         setNeedsStatusBarAppearanceUpdate()
         setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
+        focusWebViewForKeyboard()
     }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        // Pastikan webView menerima tombol fisik walau fokus sempat hilang
+        if !webView.isFirstResponder { _ = webView.becomeFirstResponder() }
+        super.pressesBegan(presses, with: event)
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        super.pressesEnded(presses, with: event)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    // MARK: - Setup
 
     private func setupWebView() {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.defaultWebpagePreferences.preferredContentMode = .desktop
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
 
         let contentController = WKUserContentController()
         contentController.add(self, name: "craftSaveFile")
@@ -42,12 +104,20 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
             forMainFrameOnly: true
         )
         contentController.addUserScript(bridgeScript)
+
+        // Auto-focus <canvas> untuk keyboard eksternal
+        let focusScript = WKUserScript(
+            source: Self.keyboardFocusJS,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
+        )
+        contentController.addUserScript(focusScript)
         config.userContentController = contentController
 
-        // Enable full desktop storage & WebGL/WebGPU acceleration
-        config.websiteDataStore = .default()
+        // Penyimpanan PERSISTEN (IndexedDB, localStorage, OPFS, cache). Jangan pernah .nonPersistent()
+        config.websiteDataStore = WKWebsiteDataStore.default()
 
-        webView = WKWebView(frame: view.bounds, configuration: config)
+        webView = CraftWebView(frame: view.bounds, configuration: config)
         webView.translatesAutoresizingMaskIntoConstraints = false
         webView.uiDelegate = self
         webView.navigationDelegate = self
@@ -61,6 +131,10 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
         webView.scrollView.isScrollEnabled = false
         webView.scrollView.pinchGestureRecognizer?.isEnabled = false
 
+        // Cegah halaman keluar tidak sengaja karena geser swipe back/forward
+        webView.allowsBackForwardNavigationGestures = false
+        webView.allowsLinkPreview = false
+
         // Present as Desktop macOS Safari so eframe/egui uses full desktop layout & shortcuts
         webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"
 
@@ -71,6 +145,100 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
             webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
+
+        // Setiap sentuhan -> pastikan webView jadi first responder (tanpa mengganggu touch ke canvas)
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleAnyTouch))
+        tap.cancelsTouchesInView = false
+        tap.delaysTouchesBegan = false
+        tap.delaysTouchesEnded = false
+        tap.delegate = self
+        webView.addGestureRecognizer(tap)
+
+        // Simpan rute aktif terakhir setiap kali URL berubah (termasuk perubahan #hash)
+        urlObservation = webView.observe(\.url, options: [.new]) { [weak self] _, _ in
+            self?.saveLastRoute()
+        }
+    }
+
+    private func setupObservers() {
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(appDidBecomeActive),
+                       name: UIApplication.didBecomeActiveNotification, object: nil)
+        nc.addObserver(self, selector: #selector(appWillResignActive),
+                       name: UIApplication.willResignActiveNotification, object: nil)
+        nc.addObserver(self, selector: #selector(appDidEnterBackground),
+                       name: UIApplication.didEnterBackgroundNotification, object: nil)
+        nc.addObserver(self, selector: #selector(appDidReceiveMemoryWarning),
+                       name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+    }
+
+    // MARK: - Keyboard focus helpers
+
+    @objc private func handleAnyTouch() {
+        focusWebViewForKeyboard()
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        return true
+    }
+
+    private func focusWebViewForKeyboard() {
+        guard let webView = webView else { return }
+        DispatchQueue.main.async {
+            if webView.window != nil && !webView.isFirstResponder {
+                _ = webView.becomeFirstResponder()
+            }
+        }
+    }
+
+    private func focusCanvasViaJS() {
+        let js = "if (window.__craftFocusCanvas) { window.__craftFocusCanvas(); }"
+        webView?.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    // MARK: - App state
+
+    @objc private func appDidBecomeActive() {
+        // JANGAN memanggil load() di sini. Hanya pulihkan bila halaman memang kosong.
+        if webView.url == nil && !webView.isLoading && didInitialLoad {
+            startLocalServerAndLoad()
+        } else {
+            focusWebViewForKeyboard()
+            focusCanvasViaJS()
+        }
+    }
+
+    @objc private func appWillResignActive() {
+        saveLastRoute()
+    }
+
+    @objc private func appDidEnterBackground() {
+        saveLastRoute()
+    }
+
+    @objc private func appDidReceiveMemoryWarning() {
+        saveLastRoute()
+    }
+
+    // MARK: - Local server + load (tunggal)
+
+    /// Port stabil (tidak memakai hashValue Swift yang diacak di tiap peluncuran),
+    /// sehingga origin http://127.0.0.1:PORT selalu sama dan IndexedDB/localStorage tidak "hilang".
+    private static func stablePort(for identifier: String) -> UInt16 {
+        var hash: UInt64 = 5381
+        for byte in identifier.utf8 {
+            hash = (hash &* 33) &+ UInt64(byte)
+        }
+        return UInt16(18000 + (hash % 1000))
+    }
+
+    private func preferredPort() -> UInt16 {
+        let saved = UserDefaults.standard.integer(forKey: Keys.lastPort)
+        if saved >= 1024 && saved <= 65535 {
+            return UInt16(saved)
+        }
+        return Self.stablePort(for: Bundle.main.bundleIdentifier ?? "craft")
     }
 
     private func startLocalServerAndLoad() {
@@ -79,24 +247,79 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
             return
         }
 
-        // Use a deterministic preferred port per app bundle so IndexedDB/localStorage persists across launches
-        let bundleHash = abs((Bundle.main.bundleIdentifier ?? "craft").hashValue)
-        let preferredPort = UInt16(18000 + (bundleHash % 1000))
-
         let localServer = LocalAssetServer(rootDirectory: wwwURL)
         self.server = localServer
 
-        localServer.start(preferredPort: preferredPort) { [weak self] result in
+        localServer.start(preferredPort: preferredPort()) { [weak self] result in
+            guard let self = self else { return }
             switch result {
             case .success(let port):
-                if let url = URL(string: "http://127.0.0.1:\(port)/index.html") {
-                    let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-                    self?.webView.load(request)
-                }
+                self.currentPort = port
+                UserDefaults.standard.set(Int(port), forKey: Keys.lastPort)
+                self.loadLastOrStartPage(port: port)
             case .failure(let error):
-                self?.showError("Failed to start local Wasm server: \(error.localizedDescription)")
+                self.showError("Failed to start local Wasm server: \(error.localizedDescription)")
             }
         }
+    }
+
+    private func loadLastOrStartPage(port: UInt16) {
+        DispatchQueue.main.async {
+            let relative = UserDefaults.standard.string(forKey: Keys.lastRelativeURL) ?? "/index.html"
+            let safeRelative = relative.hasPrefix("/") ? relative : "/index.html"
+            let urlString = "http://127.0.0.1:\(port)\(safeRelative)"
+            let url = URL(string: urlString) ?? URL(string: "http://127.0.0.1:\(port)/index.html")!
+            let request = URLRequest(url: url, cachePolicy: .useProtocolCachePolicy)
+            self.webView.load(request)
+        }
+    }
+
+    private func saveLastRoute() {
+        guard let url = webView?.url,
+              url.host == "127.0.0.1" || url.host == "localhost" else { return }
+        var relative = url.path.isEmpty ? "/index.html" : url.path
+        if let query = url.query, !query.isEmpty { relative += "?\(query)" }
+        if let fragment = url.fragment, !fragment.isEmpty { relative += "#\(fragment)" }
+        UserDefaults.standard.set(relative, forKey: Keys.lastRelativeURL)
+    }
+
+    // MARK: - WKNavigationDelegate
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        connectRetryCount = 0
+        saveLastRoute()
+        focusWebViewForKeyboard()
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let nsError = error as NSError
+        // Server lokal bisa mati saat app disuspend iPadOS -> nyalakan ulang & muat rute terakhir
+        if nsError.domain == NSURLErrorDomain,
+           nsError.code == NSURLErrorCannotConnectToHost || nsError.code == NSURLErrorNetworkConnectionLost,
+           connectRetryCount < 3 {
+            connectRetryCount += 1
+            server = nil
+            startLocalServerAndLoad()
+        }
+    }
+
+    /// iPad Gen 9 (3GB RAM): iPadOS sering mematikan proses WebContent di latar belakang.
+    /// Pulihkan ke halaman/proyek terakhir, bukan ke beranda.
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        if webView.url != nil {
+            webView.reload()
+        } else if let port = currentPort {
+            loadLastOrStartPage(port: port)
+        } else {
+            startLocalServerAndLoad()
+        }
+    }
+
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        // Izinkan semua navigasi (termasuk tombol update cloud bawaan). Gestur back/forward sudah dimatikan.
+        decisionHandler(.allow)
     }
 
     // MARK: - Native File Export Bridge (Save to iPadOS Files App)
@@ -117,34 +340,126 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
             try fileData.write(to: tempURL, options: .atomic)
             let picker = UIDocumentPickerViewController(forExporting: [tempURL], asCopy: true)
             picker.modalPresentationStyle = .formSheet
-            present(picker, animated: true)
+            topPresenter().present(picker, animated: true)
         } catch {
             showError("Could not save file: \(error.localizedDescription)")
         }
     }
 
-    // MARK: - WKUIDelegate (Native JS Alerts / Confirmations)
+    // MARK: - WKUIDelegate (Native JS Alerts / Confirmations / Prompts)
+
+    private func topPresenter() -> UIViewController {
+        var top: UIViewController = self
+        while let presented = top.presentedViewController {
+            top = presented
+        }
+        return top
+    }
 
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
         let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler() })
-        present(alert, animated: true)
+        topPresenter().present(alert, animated: true)
     }
 
     func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
         let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(false) })
         alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler(true) })
-        present(alert, animated: true)
+        topPresenter().present(alert, animated: true)
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
+        let alert = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
+        alert.addTextField { $0.text = defaultText }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(nil) })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+            completionHandler(alert.textFields?.first?.text)
+        })
+        topPresenter().present(alert, animated: true)
     }
 
     private func showError(_ text: String) {
         DispatchQueue.main.async {
             let alert = UIAlertController(title: "Craft iPad Wrapper", message: text, preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: "OK", style: .default))
-            self.present(alert, animated: true)
+            self.topPresenter().present(alert, animated: true)
         }
     }
+
+    // MARK: - Injected: Auto-focus canvas + persistent storage request
+
+    private static let keyboardFocusJS = #"""
+    (function() {
+        if (window.__craftFocusInstalled) return;
+        window.__craftFocusInstalled = true;
+
+        function isTyping() {
+            var a = document.activeElement;
+            if (!a) return false;
+            var tag = (a.tagName || "").toUpperCase();
+            return tag === "INPUT" || tag === "TEXTAREA" || a.isContentEditable === true;
+        }
+
+        function prepareTarget() {
+            var c = document.querySelector("canvas");
+            if (c) {
+                if (!c.hasAttribute("tabindex")) c.setAttribute("tabindex", "0");
+                c.style.outline = "none";
+                return c;
+            }
+            if (document.body) {
+                if (!document.body.hasAttribute("tabindex")) document.body.setAttribute("tabindex", "0");
+                document.body.style.outline = "none";
+            }
+            return null;
+        }
+
+        function focusCanvas() {
+            if (isTyping()) return;
+            var target = prepareTarget() || document.body;
+            if (!target) return;
+            try { target.focus({ preventScroll: true }); } catch (e) { try { target.focus(); } catch (e2) {} }
+        }
+        window.__craftFocusCanvas = focusCanvas;
+
+        // Fokus awal saat dimuat
+        focusCanvas();
+        window.addEventListener("load", focusCanvas);
+        setTimeout(focusCanvas, 300);
+        setTimeout(focusCanvas, 1200);
+        setTimeout(focusCanvas, 3000);
+
+        // Canvas eframe dibuat setelah Wasm siap -> pantau sampai muncul
+        try {
+            var observer = new MutationObserver(function() {
+                if (document.querySelector("canvas")) {
+                    focusCanvas();
+                    observer.disconnect();
+                }
+            });
+            observer.observe(document.documentElement, { childList: true, subtree: true });
+        } catch (e) {}
+
+        // Saat canvas disentuh/diklik: fokuskan canvas, kecuali pengguna sedang mengetik di input/textarea
+        function onPointer() {
+            setTimeout(function() { if (!isTyping()) focusCanvas(); }, 0);
+        }
+        window.addEventListener("pointerdown", onPointer, false);
+        window.addEventListener("touchend", onPointer, { passive: true });
+        window.addEventListener("focus", focusCanvas);
+        document.addEventListener("visibilitychange", function() {
+            if (document.visibilityState === "visible") focusCanvas();
+        });
+
+        // Minta penyimpanan persisten agar IndexedDB/OPFS tidak dibersihkan sistem
+        try {
+            if (navigator.storage && navigator.storage.persist) {
+                navigator.storage.persist().catch(function() {});
+            }
+        } catch (e) {}
+    })();
+    """#
 
     // MARK: - Injected iPadOS Desktop Bridge (File Saving + Touch/Pencil Ergonomics)
 
@@ -227,6 +542,10 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
                     -webkit-user-select: none !important;
                     user-select: none !important;
                     touch-action: none !important;
+                }
+                input, textarea, [contenteditable="true"] {
+                    -webkit-user-select: text !important;
+                    user-select: text !important;
                 }
                 #craft-ipad-helper {
                     position: fixed;
