@@ -26,7 +26,7 @@ final class CraftWebView: WKWebView {
     }
 }
 
-final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WKUIDelegate, WKNavigationDelegate, UIGestureRecognizerDelegate {
+final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WKUIDelegate, WKNavigationDelegate, UIGestureRecognizerDelegate, UIDocumentPickerDelegate {
     private var webView: CraftWebView!
     private var server: LocalAssetServer?
     private var currentPort: UInt16?
@@ -34,6 +34,22 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
 
     private var didInitialLoad = false
     private var connectRetryCount = 0
+
+    // Import file: completion dari runOpenPanel ditahan sampai picker selesai atau dibatalkan
+    private var openPanelCompletion: (([URL]?) -> Void)?
+
+    // Tipe file yang bisa dipilih dari Files / iCloud Drive / Photos
+    private static let importContentTypes: [UTType] = [.item, .image, .svg, .json, .data]
+
+    // Roda mouse / trackpad -> zoom kanvas (hanya gulir tidak langsung, tanpa sentuhan jari)
+    private lazy var mouseScrollPan: UIPanGestureRecognizer = {
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleMouseScroll(_:)))
+        pan.allowedScrollTypesMask = [.continuous, .discrete]
+        pan.maximumNumberOfTouches = 0
+        pan.cancelsTouchesInView = false
+        pan.delegate = self
+        return pan
+    }()
 
     private enum Keys {
         static let lastPort = "craft.lastPort"
@@ -112,6 +128,31 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
             forMainFrameOnly: true
         )
         contentController.addUserScript(focusScript)
+
+        // Import file: polyfill window.showOpenFilePicker -> <input type="file"> (dialog Files iPad)
+        let openPickerScript = WKUserScript(
+            source: Self.openFilePickerPolyfillJS,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+        contentController.addUserScript(openPickerScript)
+
+        // Input: jembatan roda mouse -> zoom, dan jembatan stylus (pen) -> MouseEvent
+        let inputBridgeScript = WKUserScript(
+            source: Self.wheelAndPenBridgeJS,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+        contentController.addUserScript(inputBridgeScript)
+
+        // Stylus: tidak memicu seleksi teks / kaca pembesar iPadOS
+        let stylusCSSScript = WKUserScript(
+            source: Self.stylusCSSJS,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
+        )
+        contentController.addUserScript(stylusCSSScript)
+
         config.userContentController = contentController
 
         // Penyimpanan PERSISTEN (IndexedDB, localStorage, OPFS, cache). Jangan pernah .nonPersistent()
@@ -130,6 +171,8 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
         webView.scrollView.alwaysBounceHorizontal = false
         webView.scrollView.isScrollEnabled = false
         webView.scrollView.pinchGestureRecognizer?.isEnabled = false
+        // Stylus: goresan awal tidak ditunda sistem
+        webView.scrollView.delaysContentTouches = false
 
         // Cegah halaman keluar tidak sengaja karena geser swipe back/forward
         webView.allowsBackForwardNavigationGestures = false
@@ -153,6 +196,9 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
         tap.delaysTouchesEnded = false
         tap.delegate = self
         webView.addGestureRecognizer(tap)
+
+        // Roda mouse / trackpad -> zoom
+        webView.addGestureRecognizer(mouseScrollPan)
 
         // Simpan rute aktif terakhir setiap kali URL berubah (termasuk perubahan #hash)
         urlObservation = webView.observe(\.url, options: [.new]) { [weak self] _, _ in
@@ -346,6 +392,70 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
         }
     }
 
+    // MARK: - Import file: WKUIDelegate runOpenPanel -> UIDocumentPickerViewController (asCopy)
+
+    func webView(_ webView: WKWebView,
+                 runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping ([URL]?) -> Void) {
+        // Picker lama yang masih menggantung dibatalkan dulu agar completion-nya tidak hilang
+        if let pending = openPanelCompletion {
+            openPanelCompletion = nil
+            pending(nil)
+        }
+
+        // Tanpa jendela aktif, picker tidak bisa ditampilkan: batalkan agar WKWebView tidak hang
+        guard view.window != nil else {
+            completionHandler(nil)
+            return
+        }
+
+        openPanelCompletion = completionHandler
+
+        // asCopy: true -> file dari Files / iCloud Drive disalin ke sandbox dan terbaca tanpa error izin
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: CraftWebViewController.importContentTypes,
+            asCopy: true
+        )
+        picker.delegate = self
+        picker.allowsMultipleSelection = parameters.allowsMultipleSelection
+        picker.modalPresentationStyle = .formSheet
+        topPresenter().present(picker, animated: true)
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        let handler = openPanelCompletion
+        openPanelCompletion = nil
+        handler?(urls)
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        let handler = openPanelCompletion
+        openPanelCompletion = nil
+        handler?(nil)
+    }
+
+    // MARK: - Roda mouse / trackpad -> zoom kanvas
+
+    /// UIPanGestureRecognizer hanya menerima gulir tidak langsung (roda mouse / trackpad) karena
+    /// maximumNumberOfTouches = 0, sehingga jari & Apple Pencil tidak ikut terbaca di sini.
+    /// Delta dan posisi kursor diteruskan ke JavaScript sebagai WheelEvent ber-Ctrl.
+    @objc private func handleMouseScroll(_ gr: UIPanGestureRecognizer) {
+        guard let webView = webView else { return }
+        let t = gr.translation(in: webView)
+        guard t.x != 0 || t.y != 0 else { return }
+        gr.setTranslation(.zero, in: webView)
+
+        let loc = gr.location(in: webView)
+        // Konvensi DOM WheelEvent: deltaY positif = gulir ke bawah (berlawanan dengan translasi UIKit)
+        let dx = String(format: "%.2f", -Double(t.x))
+        let dy = String(format: "%.2f", -Double(t.y))
+        let px = String(format: "%.1f", Double(loc.x))
+        let py = String(format: "%.1f", Double(loc.y))
+        let js = "if (window.__craftNativeScroll) { window.__craftNativeScroll(\(dx), \(dy), \(px), \(py)); }"
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
     // MARK: - WKUIDelegate (Native JS Alerts / Confirmations / Prompts)
 
     private func topPresenter() -> UIViewController {
@@ -458,6 +568,183 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
                 navigator.storage.persist().catch(function() {});
             }
         } catch (e) {}
+    })();
+    """#
+
+    // MARK: - Injected: Import file polyfill (showOpenFilePicker -> <input type="file">)
+
+    private static let openFilePickerPolyfillJS = #"""
+    (function() {
+        if (window.__craftOpenPickerInstalled) return;
+        window.__craftOpenPickerInstalled = true;
+
+        function acceptFrom(options) {
+            var out = [];
+            ((options && options.types) || []).forEach(function(t) {
+                var acc = (t && t.accept) ? t.accept : {};
+                Object.keys(acc).forEach(function(mime) {
+                    out.push(mime);
+                    (acc[mime] || []).forEach(function(ext) { out.push(ext); });
+                });
+            });
+            return out.join(",");
+        }
+
+        function abortError() {
+            try {
+                return new DOMException("The user aborted a request.", "AbortError");
+            } catch (e) {
+                var err = new Error("The user aborted a request.");
+                err.name = "AbortError";
+                return err;
+            }
+        }
+
+        // Dipanggil dari gestur pengguna (tombol): input file dibuka lewat dialog native iPadOS
+        window.showOpenFilePicker = function(options) {
+            return new Promise(function(resolve, reject) {
+                var input = document.createElement("input");
+                input.type = "file";
+                input.multiple = !!(options && options.multiple);
+                var accept = acceptFrom(options);
+                if (accept) input.accept = accept;
+                input.style.cssText = "position:fixed;left:-9999px;top:-9999px;opacity:0;";
+
+                input.addEventListener("change", function() {
+                    var files = Array.prototype.slice.call(input.files || []);
+                    input.remove();
+                    if (!files.length) { reject(abortError()); return; }
+                    resolve(files.map(function(f) {
+                        return { kind: "file", name: f.name, getFile: function() { return Promise.resolve(f); } };
+                    }));
+                });
+                input.addEventListener("cancel", function() {
+                    input.remove();
+                    reject(abortError());
+                });
+
+                (document.body || document.documentElement).appendChild(input);
+                input.click();
+            });
+        };
+    })();
+    """#
+
+    // MARK: - Injected: Wheel (roda mouse -> zoom) + Stylus (Apple Pencil -> MouseEvent)
+
+    private static let wheelAndPenBridgeJS = #"""
+    (function() {
+        if (window.__craftInputBridgeInstalled) return;
+        window.__craftInputBridgeInstalled = true;
+
+        // ----- Lacak posisi kursor terakhir (untuk jembatan roda) -----
+        var lastX = -1, lastY = -1;
+        function track(e) { lastX = e.clientX; lastY = e.clientY; }
+        window.addEventListener("pointermove", track, { capture: true, passive: true });
+        window.addEventListener("mousemove", track, { capture: true, passive: true });
+
+        // ----- Roda native (trusted, tanpa Ctrl) diblokir: zoom datang dari jembatan native -----
+        // Mencegah zoom ganda bila WebKit juga mengirim wheel native untuk gulir yang sama.
+        window.addEventListener("wheel", function(e) {
+            if (!e.isTrusted || e.ctrlKey || e.metaKey) return;
+            e.preventDefault();
+            e.stopImmediatePropagation();
+        }, { capture: true, passive: false });
+
+        // Dipanggil dari Swift (UIPanGestureRecognizer): gulir -> WheelEvent ber-Ctrl di bawah kursor
+        window.__craftNativeScroll = function(dx, dy, x, y) {
+            var px = (x >= 0) ? x : lastX;
+            var py = (y >= 0) ? y : lastY;
+            if (px < 0 || py < 0) {
+                px = window.innerWidth / 2;
+                py = window.innerHeight / 2;
+            }
+            var target = document.elementFromPoint(px, py) || document.querySelector("canvas") || document.body;
+            if (!target) return;
+            target.dispatchEvent(new WheelEvent("wheel", {
+                deltaX: dx,
+                deltaY: dy,
+                deltaMode: 0,
+                ctrlKey: true,
+                metaKey: true,
+                clientX: px,
+                clientY: py,
+                bubbles: true,
+                cancelable: true,
+                view: window
+            }));
+        };
+
+        // ----- Stylus (Apple Pencil / pen): pointer pen -> MouseEvent sinkron -----
+        // Untuk aplikasi yang hanya mendengarkan mousedown/mousemove/mouseup.
+        var penTarget = null;
+
+        function isTextField(el) {
+            if (!el) return false;
+            var tag = (el.tagName || "").toUpperCase();
+            return tag === "INPUT" || tag === "TEXTAREA" || el.isContentEditable === true;
+        }
+
+        function mouseInit(e, buttons) {
+            return {
+                bubbles: true,
+                cancelable: true,
+                composed: true,
+                view: window,
+                clientX: e.clientX,
+                clientY: e.clientY,
+                screenX: e.screenX,
+                screenY: e.screenY,
+                button: 0,
+                buttons: buttons,
+                detail: 1
+            };
+        }
+
+        window.addEventListener("pointerdown", function(e) {
+            if (e.pointerType !== "pen" || e.button > 0) return;
+            var t = document.elementFromPoint(e.clientX, e.clientY) || document.body;
+            if (!t || isTextField(t)) return;   // input teks tetap memakai perilaku native
+
+            // preventDefault mencegah mouse kompatibilitas ganda dan seleksi teks
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            penTarget = t;
+            if (window.__craftFocusCanvas) window.__craftFocusCanvas();
+            t.dispatchEvent(new MouseEvent("mousedown", mouseInit(e, 1)));
+        }, true);
+
+        window.addEventListener("pointermove", function(e) {
+            if (e.pointerType !== "pen" || !penTarget) return;
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            penTarget.dispatchEvent(new MouseEvent("mousemove", mouseInit(e, 1)));
+        }, true);
+
+        function endPen(e) {
+            if (e.pointerType !== "pen" || !penTarget) return;
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            var t = penTarget;
+            penTarget = null;
+            t.dispatchEvent(new MouseEvent("mouseup", mouseInit(e, 0)));
+        }
+        window.addEventListener("pointerup", endPen, true);
+        window.addEventListener("pointercancel", endPen, true);
+    })();
+    """#
+
+    // MARK: - Injected: Stylus CSS (touch-action & seleksi)
+
+    private static let stylusCSSJS = #"""
+    (function() {
+        if (document.getElementById("craft-stylus-css")) return;
+        var s = document.createElement("style");
+        s.id = "craft-stylus-css";
+        s.textContent =
+            "body, canvas, svg { touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }" +
+            " input, textarea, [contenteditable=\"true\"] { -webkit-user-select: text; user-select: text; }";
+        (document.head || document.documentElement).appendChild(s);
     })();
     """#
 
