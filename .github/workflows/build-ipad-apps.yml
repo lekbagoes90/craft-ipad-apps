@@ -16,7 +16,7 @@ permissions:
 jobs:
   build-ipa:
     name: Build ${{ matrix.app_name }} (.ipa)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     strategy:
       max-parallel: 1
       fail-fast: false
