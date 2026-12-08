@@ -1,0 +1,296 @@
+name: Build AniCraft (unsigned IPA)
+
+on:
+  workflow_dispatch:
+    inputs:
+      anicraft_ref:
+        description: "Branch, tag, atau commit storytold/anicraft"
+        required: false
+        default: "main"
+        type: string
+      wasm_opt:
+        description: "Optimalkan .wasm dengan wasm-opt (matikan bila aplikasi gagal start)"
+        required: false
+        default: true
+        type: boolean
+      upload_release:
+        description: "Unggah juga ke GitHub Release v1.0.0"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-anicraft
+  cancel-in-progress: false
+
+jobs:
+  build-ipa:
+    name: Build AniCraft (.ipa)
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+    env:
+      APP_NAME: AniCraft
+      APP_BUNDLE_ID: com.storytold.anicraft
+      IPA_NAME: AniCraft-unsigned.ipa
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Clone storytold/anicraft
+        id: src
+        env:
+          ANICRAFT_REF: ${{ inputs.anicraft_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          SRC="$RUNNER_TEMP/anicraft"
+          git init -q "$SRC"
+          git -C "$SRC" remote add origin https://github.com/storytold/anicraft
+          git -C "$SRC" fetch -q --depth 1 origin "$ANICRAFT_REF"
+          git -C "$SRC" checkout -q --detach FETCH_HEAD
+          git -C "$SRC" log -1 --format='AniCraft %H (%ci) %s'
+
+          WB_VERSION="$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print; exit }' "$SRC/Cargo.lock")"
+          [ -n "$WB_VERSION" ] || { echo "::error::Versi wasm-bindgen tidak ditemukan di Cargo.lock"; exit 1; }
+
+          echo "dir=$SRC" >> "$GITHUB_OUTPUT"
+          echo "wasm_bindgen=$WB_VERSION" >> "$GITHUB_OUTPUT"
+          echo "lock_hash=$(shasum -a 256 "$SRC/Cargo.lock" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Select Xcode 16.4
+        run: |
+          if [ -d /Applications/Xcode_16.4.app ]; then
+            sudo xcode-select -s /Applications/Xcode_16.4.app
+          fi
+          xcodebuild -version
+
+      - name: Restore Cargo Cache
+        id: cargo-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ runner.temp }}/cargo-target
+            ${{ runner.temp }}/wasm-bindgen
+          key: anicraft-${{ runner.os }}-${{ runner.arch }}-${{ steps.src.outputs.lock_hash }}
+          restore-keys: |
+            anicraft-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Rust stable + wasm32-unknown-unknown
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Install wasm-bindgen-cli
+        env:
+          WB_VERSION: ${{ steps.src.outputs.wasm_bindgen }}
+        run: |
+          set -euo pipefail
+          WB_ROOT="$RUNNER_TEMP/wasm-bindgen"
+          if [ "$("$WB_ROOT/bin/wasm-bindgen" --version 2>/dev/null | awk '{ print $2 }')" != "$WB_VERSION" ]; then
+            cargo install wasm-bindgen-cli --version "$WB_VERSION" --locked --force --root "$WB_ROOT"
+          fi
+          echo "$WB_ROOT/bin" >> "$GITHUB_PATH"
+          "$WB_ROOT/bin/wasm-bindgen" --version
+
+      - name: Install binaryen (wasm-opt)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          DL="$RUNNER_TEMP/binaryen-dl"
+          BINARYEN="$RUNNER_TEMP/binaryen"
+          mkdir -p "$DL" "$BINARYEN"
+          gh release download --repo WebAssembly/binaryen --pattern '*-x86_64-macos.tar.gz' --dir "$DL" --clobber
+          tar -xzf "$DL"/*-x86_64-macos.tar.gz -C "$BINARYEN" --strip-components 1
+          echo "$BINARYEN/bin" >> "$GITHUB_PATH"
+          "$BINARYEN/bin/wasm-opt" --version
+
+      - name: Build Web Editor (scripts/build-web.sh)
+        env:
+          SRC: ${{ steps.src.outputs.dir }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          chmod +x scripts/build-web.sh
+          ./scripts/build-web.sh
+
+          for f in index.html anicraft.js anicraft_bg.wasm anicraft.png guide/index.html; do
+            [ -s "web/$f" ] || { echo "::error::web/$f tidak ada atau kosong"; exit 1; }
+          done
+
+      - name: Save Cargo Cache
+        if: steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ runner.temp }}/cargo-target
+            ${{ runner.temp }}/wasm-bindgen
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+      - name: Optimize WebAssembly (wasm-opt)
+        if: inputs.wasm_opt
+        env:
+          SRC: ${{ steps.src.outputs.dir }}
+        run: |
+          set -euo pipefail
+          cd "$SRC/web"
+          BEFORE=$(wc -c < anicraft_bg.wasm | tr -d ' ')
+          if wasm-opt -O2 \
+              --enable-bulk-memory \
+              --enable-bulk-memory-opt \
+              --enable-call-indirect-overlong \
+              --enable-mutable-globals \
+              --enable-nontrapping-float-to-int \
+              --enable-sign-ext \
+              --enable-reference-types \
+              --enable-multivalue \
+              anicraft_bg.wasm -o anicraft_bg.opt.wasm; then
+            mv anicraft_bg.opt.wasm anicraft_bg.wasm
+            AFTER=$(wc -c < anicraft_bg.wasm | tr -d ' ')
+            echo "anicraft_bg.wasm: $((BEFORE / 1024)) KB -> $((AFTER / 1024)) KB"
+          else
+            rm -f anicraft_bg.opt.wasm
+            echo "::warning::wasm-opt gagal; memakai .wasm asli dari build-web.sh"
+          fi
+
+      - name: Copy WebAssembly Bundle to ios-wrapper/www
+        env:
+          SRC: ${{ steps.src.outputs.dir }}
+        run: |
+          set -euo pipefail
+          rm -rf ios-wrapper/www
+          mkdir -p ios-wrapper/www
+          cp -R "$SRC/web"/. ios-wrapper/www/
+          ls -lh ios-wrapper/www
+
+      - name: Format Official 1024x1024 App Icon for AniCraft
+        env:
+          SRC: ${{ steps.src.outputs.dir }}
+        run: |
+          set -euo pipefail
+          ICON_SET="ios-wrapper/Sources/Assets.xcassets/AppIcon.appiconset"
+          mkdir -p "$ICON_SET"
+          cp "$SRC/assets/app-icon/anicraft-1024.png" /tmp/raw-icon.png
+
+          pip3 install --quiet --break-system-packages Pillow
+          python3 - << 'PYEOF'
+          from PIL import Image
+          img = Image.open("/tmp/raw-icon.png").convert("RGBA")
+          w, h = img.size
+          px = img.load()
+          min_x, min_y, max_x, max_y = w, h, 0, 0
+          for y in range(0, h, 2):
+              for x in range(0, w, 2):
+                  if px[x, y][3] > 200:
+                      if x < min_x: min_x = x
+                      if y < min_y: min_y = y
+                      if x > max_x: max_x = x
+                      if y > max_y: max_y = y
+          if max_x <= min_x or max_y <= min_y:
+              min_x, min_y, max_x, max_y = 0, 0, w - 1, h - 1
+          sample = px[w // 2, min(h - 1, min_y + 25)]
+          bg_rgb = (sample[0], sample[1], sample[2]) if sample[3] > 200 else (30, 41, 59)
+          cropped = img.crop((min_x, min_y, max_x + 1, max_y + 1)).resize((1024, 1024), Image.Resampling.LANCZOS)
+          bg = Image.new("RGBA", (1024, 1024), (*bg_rgb, 255))
+          bg.alpha_composite(cropped)
+          bg.convert("RGB").save("ios-wrapper/Sources/Assets.xcassets/AppIcon.appiconset/AppIcon.png", "PNG")
+          PYEOF
+
+          cat > "$ICON_SET/Contents.json" << 'EOF'
+          {
+            "images" : [
+              {
+                "filename" : "AppIcon.png",
+                "idiom" : "universal",
+                "platform" : "ios",
+                "size" : "1024x1024"
+              }
+            ],
+            "info" : {
+              "author" : "xcode",
+              "version" : 1
+            }
+          }
+          EOF
+
+      - name: Build Unsigned iPadOS .ipa with Xcode
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+
+          cd ios-wrapper
+          xcodegen generate
+
+          xcodebuild -project CraftiPadApp.xcodeproj \
+            -scheme CraftiPadApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            APP_NAME="$APP_NAME" \
+            APP_DISPLAY_NAME="$APP_NAME" \
+            APP_BUNDLE_ID="$APP_BUNDLE_ID" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
+
+          APP="build/Build/Products/Release-iphoneos/$APP_NAME.app"
+          [ -s "$APP/www/anicraft_bg.wasm" ] || { echo "::error::www/anicraft_bg.wasm tidak masuk ke bundle"; exit 1; }
+
+          # Dibaca CraftWebViewController versi baru (mode app://); versi lama mengabaikannya
+          /usr/libexec/PlistBuddy -c "Add :CraftUseCustomScheme bool true" "$APP/Info.plist" 2>/dev/null \
+            || /usr/libexec/PlistBuddy -c "Set :CraftUseCustomScheme true" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$APP/Info.plist"
+
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -r -y -q "$GITHUB_WORKSPACE/$IPA_NAME" Payload
+          ls -lh "$GITHUB_WORKSPACE/$IPA_NAME"
+
+      - name: Show Xcode Errors
+        if: failure()
+        run: |
+          if [ -f "$RUNNER_TEMP/xcodebuild.log" ]; then
+            grep -nE 'error:' "$RUNNER_TEMP/xcodebuild.log" | head -n 60 || true
+          fi
+
+      - name: Upload xcodebuild Log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: ${{ runner.temp }}/xcodebuild.log
+          if-no-files-found: ignore
+
+      - name: Upload AniCraft-unsigned.ipa Workflow Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AniCraft-unsigned
+          path: AniCraft-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload AniCraft-unsigned.ipa to GitHub Release v1.0.0
+        if: inputs.upload_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view v1.0.0 >/dev/null 2>&1; then
+            gh release create v1.0.0 --title "ArtCraft Suite for iPadOS (All 13 Apps)" --notes "Complete 13-app iPadOS .ipa suite and live Web App Hub." || true
+          fi
+          gh release upload v1.0.0 "$IPA_NAME" --clobber
