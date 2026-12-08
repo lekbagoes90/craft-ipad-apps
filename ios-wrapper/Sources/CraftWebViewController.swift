@@ -2,15 +2,425 @@ import UIKit
 import WebKit
 import UniformTypeIdentifiers
 
-// MARK: - WKWebView subclass: hardware keyboard support
+// =====================================================================================
+//  CraftWebViewController.swift
+//
+//  Wrapper WKWebView untuk aplikasi ArtCraft berbasis Rust/egui + WebAssembly
+//  (VectorCraft, EffectCraft, PhotoCraft, AniCraft) di iPadOS lewat LiveContainer.
+//
+//  Dua mode pemuatan halaman:
+//    1. Skema kustom  app://localhost/  (WKURLSchemeHandler, MIME benar untuk .wasm)
+//       Aktif bila Info.plist berisi  CraftUseCustomScheme = true  (workflow AniCraft
+//       menulisnya), atau bundle ID diawali "com.storytold.anicraft".
+//    2. Mode lama: server HTTP lokal  http://127.0.0.1:PORT  (LocalAssetServer).
+//       Dipertahankan agar origin (IndexedDB / localStorage) aplikasi ArtCraft yang
+//       sudah ada tidak berubah dan proyek tersimpan tidak "hilang".
+// =====================================================================================
 
-/// WKWebView khusus yang selalu bisa menjadi first responder dan meneruskan
-/// semua event tombol fisik (Bluetooth keyboard) ke WebKit tanpa tertahan.
+// MARK: - Skema kustom app://localhost/  (melayani folder "www" di dalam bundle)
+
+/// Melayani file dari folder `www` di bundle lewat `app://localhost/...` dengan header MIME
+/// yang benar (terutama `application/wasm`, supaya `WebAssembly.instantiateStreaming` jalan).
+final class CraftBundleSchemeHandler: NSObject, WKURLSchemeHandler {
+    static let scheme = "app"
+    static let host = "localhost"
+
+    private struct Reply {
+        let status: Int
+        let headers: [String: String]
+        let body: Data
+    }
+
+    private let rootDirectory: URL
+    private let ioQueue = DispatchQueue(label: "craft.scheme.io", qos: .userInitiated, attributes: .concurrent)
+    /// Task yang masih aktif. Hanya disentuh dari main thread.
+    private var activeTasks = Set<ObjectIdentifier>()
+
+    init(rootDirectory: URL) {
+        self.rootDirectory = rootDirectory.standardizedFileURL
+        super.init()
+    }
+
+    private static let mimeTypes: [String: String] = [
+        "html": "text/html; charset=utf-8",
+        "htm": "text/html; charset=utf-8",
+        "js": "application/javascript; charset=utf-8",
+        "mjs": "application/javascript; charset=utf-8",
+        "wasm": "application/wasm",
+        "css": "text/css; charset=utf-8",
+        "json": "application/json; charset=utf-8",
+        "map": "application/json; charset=utf-8",
+        "webmanifest": "application/manifest+json; charset=utf-8",
+        "txt": "text/plain; charset=utf-8",
+        "xml": "application/xml; charset=utf-8",
+        "svg": "image/svg+xml",
+        "png": "image/png",
+        "jpg": "image/jpeg",
+        "jpeg": "image/jpeg",
+        "gif": "image/gif",
+        "webp": "image/webp",
+        "avif": "image/avif",
+        "ico": "image/x-icon",
+        "woff": "font/woff",
+        "woff2": "font/woff2",
+        "ttf": "font/ttf",
+        "otf": "font/otf",
+        "mp3": "audio/mpeg",
+        "ogg": "audio/ogg",
+        "wav": "audio/wav",
+        "mp4": "video/mp4",
+        "webm": "video/webm"
+    ]
+
+    static func mimeType(forExtension ext: String) -> String {
+        return mimeTypes[ext.lowercased()] ?? "application/octet-stream"
+    }
+
+    // MARK: Resolusi path -> file
+
+    private func resolveFileURL(path rawPath: String) -> URL? {
+        var path = rawPath
+        if path.isEmpty || path == "/" { path = "/index.html" }
+
+        let components = path.split(separator: "/", omittingEmptySubsequences: true).map { String($0) }
+        // Cegah path traversal keluar dari folder www
+        if components.contains("..") { return nil }
+
+        var fileURL = rootDirectory
+        for component in components {
+            fileURL.appendPathComponent(component)
+        }
+
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: fileURL.path, isDirectory: &isDirectory), isDirectory.boolValue {
+            fileURL.appendPathComponent("index.html")
+        }
+        return fileURL
+    }
+
+    func hasResource(atPath path: String) -> Bool {
+        guard let fileURL = resolveFileURL(path: path) else { return false }
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: fileURL.path, isDirectory: &isDirectory) && !isDirectory.boolValue
+    }
+
+    // MARK: Respons
+
+    private func plainReply(status: Int, text: String) -> Reply {
+        let body = Data(text.utf8)
+        return Reply(
+            status: status,
+            headers: [
+                "Content-Type": "text/plain; charset=utf-8",
+                "Content-Length": "\(body.count)",
+                "Cache-Control": "no-store"
+            ],
+            body: body
+        )
+    }
+
+    private static func parseRange(_ header: String, total: Int) -> (start: Int, end: Int)? {
+        guard total > 0, header.hasPrefix("bytes=") else { return nil }
+        let spec = header.dropFirst(6).split(separator: ",").first.map { String($0) } ?? ""
+        let parts = spec
+            .split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+            .map { String($0).trimmingCharacters(in: .whitespaces) }
+        guard parts.count == 2 else { return nil }
+
+        if parts[0].isEmpty {
+            guard let suffix = Int(parts[1]), suffix > 0 else { return nil }
+            return (max(0, total - suffix), total - 1)
+        }
+        guard let start = Int(parts[0]), start < total else { return nil }
+        let end = Int(parts[1]).map { min($0, total - 1) } ?? (total - 1)
+        guard end >= start else { return nil }
+        return (start, end)
+    }
+
+    private func buildReply(for request: URLRequest) -> Reply {
+        guard let url = request.url, let fileURL = resolveFileURL(path: url.path) else {
+            return plainReply(status: 404, text: "Not found")
+        }
+        guard let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe) else {
+            return plainReply(status: 404, text: "Not found")
+        }
+
+        var headers: [String: String] = [
+            "Content-Type": Self.mimeType(forExtension: fileURL.pathExtension),
+            "Cache-Control": "no-cache",
+            "Accept-Ranges": "bytes",
+            "Access-Control-Allow-Origin": "*",
+            "X-Content-Type-Options": "nosniff"
+        ]
+
+        if let rangeHeader = request.value(forHTTPHeaderField: "Range"),
+           let range = Self.parseRange(rangeHeader, total: data.count) {
+            let slice = data.subdata(in: range.start..<(range.end + 1))
+            headers["Content-Range"] = "bytes \(range.start)-\(range.end)/\(data.count)"
+            headers["Content-Length"] = "\(slice.count)"
+            return Reply(status: 206, headers: headers, body: slice)
+        }
+
+        headers["Content-Length"] = "\(data.count)"
+        return Reply(status: 200, headers: headers, body: data)
+    }
+
+    // MARK: WKURLSchemeHandler
+
+    func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        let id = ObjectIdentifier(urlSchemeTask)
+        activeTasks.insert(id)
+        let request = urlSchemeTask.request
+
+        ioQueue.async { [weak self] in
+            guard let self = self else { return }
+            let reply = self.buildReply(for: request)
+
+            DispatchQueue.main.async {
+                // Task sudah dihentikan WebKit (stop dipanggil): jangan disentuh lagi
+                guard self.activeTasks.contains(id) else { return }
+                self.activeTasks.remove(id)
+
+                guard let url = request.url,
+                      let response = HTTPURLResponse(
+                        url: url,
+                        statusCode: reply.status,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: reply.headers
+                      ) else {
+                    urlSchemeTask.didFailWithError(URLError(.badServerResponse))
+                    return
+                }
+                urlSchemeTask.didReceive(response)
+                urlSchemeTask.didReceive(reply.body)
+                urlSchemeTask.didFinish()
+            }
+        }
+    }
+
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {
+        activeTasks.remove(ObjectIdentifier(urlSchemeTask))
+    }
+}
+
+// MARK: - Peta tombol: UIKey / UIKeyCommand -> properti KeyboardEvent DOM
+
+struct CraftDOMKey {
+    let key: String
+    let code: String
+    let keyCode: Int
+    let location: Int
+}
+
+enum CraftKeyMap {
+    private struct HIDEntry {
+        let code: String
+        let keyCode: Int
+        let location: Int
+        let fixedKey: String?
+        let baseChar: String?
+    }
+
+    /// Tabel HID usage -> properti DOM. Memakai angka HID langsung (bukan nama enum UIKit).
+    private static let hidTable: [Int: HIDEntry] = {
+        var t: [Int: HIDEntry] = [:]
+
+        // Huruf A-Z (HID 0x04...0x1D)
+        for i in 0..<26 {
+            let upper = String(Character(UnicodeScalar(UInt8(65 + i))))
+            t[0x04 + i] = HIDEntry(code: "Key" + upper, keyCode: 65 + i, location: 0,
+                                   fixedKey: nil, baseChar: upper.lowercased())
+        }
+        // Angka 1-9 lalu 0
+        for i in 0..<9 {
+            t[0x1E + i] = HIDEntry(code: "Digit\(i + 1)", keyCode: 49 + i, location: 0,
+                                   fixedKey: nil, baseChar: "\(i + 1)")
+        }
+        t[0x27] = HIDEntry(code: "Digit0", keyCode: 48, location: 0, fixedKey: nil, baseChar: "0")
+
+        // Tanda baca
+        let punctuation: [(Int, String, Int, String)] = [
+            (0x2D, "Minus", 189, "-"),
+            (0x2E, "Equal", 187, "="),
+            (0x2F, "BracketLeft", 219, "["),
+            (0x30, "BracketRight", 221, "]"),
+            (0x31, "Backslash", 220, "\\"),
+            (0x33, "Semicolon", 186, ";"),
+            (0x34, "Quote", 222, "'"),
+            (0x35, "Backquote", 192, "`"),
+            (0x36, "Comma", 188, ","),
+            (0x37, "Period", 190, "."),
+            (0x38, "Slash", 191, "/"),
+            (0x64, "IntlBackslash", 226, "\\")
+        ]
+        for (hid, code, keyCode, ch) in punctuation {
+            t[hid] = HIDEntry(code: code, keyCode: keyCode, location: 0, fixedKey: nil, baseChar: ch)
+        }
+
+        func named(_ hid: Int, _ code: String, _ key: String, _ keyCode: Int, _ location: Int = 0) {
+            t[hid] = HIDEntry(code: code, keyCode: keyCode, location: location, fixedKey: key, baseChar: nil)
+        }
+
+        named(0x28, "Enter", "Enter", 13)
+        named(0x29, "Escape", "Escape", 27)
+        named(0x2A, "Backspace", "Backspace", 8)
+        named(0x2B, "Tab", "Tab", 9)
+        named(0x2C, "Space", " ", 32)
+        named(0x39, "CapsLock", "CapsLock", 20)
+        for i in 0..<12 {
+            named(0x3A + i, "F\(i + 1)", "F\(i + 1)", 112 + i)
+        }
+        named(0x46, "PrintScreen", "PrintScreen", 44)
+        named(0x47, "ScrollLock", "ScrollLock", 145)
+        named(0x48, "Pause", "Pause", 19)
+        named(0x49, "Insert", "Insert", 45)
+        named(0x4A, "Home", "Home", 36)
+        named(0x4B, "PageUp", "PageUp", 33)
+        named(0x4C, "Delete", "Delete", 46)
+        named(0x4D, "End", "End", 35)
+        named(0x4E, "PageDown", "PageDown", 34)
+        named(0x4F, "ArrowRight", "ArrowRight", 39)
+        named(0x50, "ArrowLeft", "ArrowLeft", 37)
+        named(0x51, "ArrowDown", "ArrowDown", 40)
+        named(0x52, "ArrowUp", "ArrowUp", 38)
+
+        // Keypad (location = 3)
+        named(0x53, "NumLock", "NumLock", 144, 3)
+        named(0x54, "NumpadDivide", "/", 111, 3)
+        named(0x55, "NumpadMultiply", "*", 106, 3)
+        named(0x56, "NumpadSubtract", "-", 109, 3)
+        named(0x57, "NumpadAdd", "+", 107, 3)
+        named(0x58, "NumpadEnter", "Enter", 13, 3)
+        for i in 0..<9 {
+            named(0x59 + i, "Numpad\(i + 1)", "\(i + 1)", 97 + i, 3)
+        }
+        named(0x62, "Numpad0", "0", 96, 3)
+        named(0x63, "NumpadDecimal", ".", 110, 3)
+
+        // Modifier (location 1 = kiri, 2 = kanan)
+        named(0xE0, "ControlLeft", "Control", 17, 1)
+        named(0xE1, "ShiftLeft", "Shift", 16, 1)
+        named(0xE2, "AltLeft", "Alt", 18, 1)
+        named(0xE3, "MetaLeft", "Meta", 91, 1)
+        named(0xE4, "ControlRight", "Control", 17, 2)
+        named(0xE5, "ShiftRight", "Shift", 16, 2)
+        named(0xE6, "AltRight", "Alt", 18, 2)
+        named(0xE7, "MetaRight", "Meta", 93, 2)
+
+        return t
+    }()
+
+    /// Dari UIKey (tombol fisik yang ditekan). nil bila tombol tidak dikenal.
+    static func info(for key: UIKey) -> CraftDOMKey? {
+        let hid = Int(key.keyCode.rawValue)
+        guard let entry = hidTable[hid] else { return nil }
+
+        if let fixed = entry.fixedKey {
+            return CraftDOMKey(key: fixed, code: entry.code, keyCode: entry.keyCode, location: entry.location)
+        }
+
+        let flags = key.modifierFlags
+        let shift = flags.contains(.shift)
+        let caps = flags.contains(.alphaShift)
+        let ignoreModifiers = flags.contains(.control) || flags.contains(.command) || flags.contains(.alternate)
+
+        func single(_ s: String) -> String? {
+            let scalars = s.unicodeScalars
+            guard scalars.count == 1, let first = scalars.first, first.value >= 0x20, first.value != 0x7F else {
+                return nil
+            }
+            return s
+        }
+
+        var chosen: String? = single(ignoreModifiers ? key.charactersIgnoringModifiers : key.characters)
+        if chosen == nil { chosen = single(key.charactersIgnoringModifiers) }
+        if chosen == nil, let base = entry.baseChar {
+            let isLetter = base.rangeOfCharacter(from: .letters) != nil
+            chosen = (isLetter && (shift != caps)) ? base.uppercased() : base
+        }
+        return CraftDOMKey(key: chosen ?? "Unidentified", code: entry.code,
+                           keyCode: entry.keyCode, location: entry.location)
+    }
+
+    private static let symbolTable: [String: (code: String, keyCode: Int, shifted: String)] = [
+        "-": ("Minus", 189, "_"),
+        "=": ("Equal", 187, "+"),
+        "[": ("BracketLeft", 219, "{"),
+        "]": ("BracketRight", 221, "}"),
+        "\\": ("Backslash", 220, "|"),
+        ";": ("Semicolon", 186, ":"),
+        "'": ("Quote", 222, "\""),
+        ",": ("Comma", 188, "<"),
+        ".": ("Period", 190, ">"),
+        "/": ("Slash", 191, "?"),
+        "`": ("Backquote", 192, "~")
+    ]
+
+    private static let shiftedDigits: [Character] = Array(")!@#$%^&*(")
+
+    /// Dari input UIKeyCommand (tombol pintasan).
+    static func info(forCommandInput input: String, flags: UIKeyModifierFlags) -> CraftDOMKey? {
+        let shift = flags.contains(.shift)
+
+        switch input {
+        case UIKeyCommand.inputUpArrow:
+            return CraftDOMKey(key: "ArrowUp", code: "ArrowUp", keyCode: 38, location: 0)
+        case UIKeyCommand.inputDownArrow:
+            return CraftDOMKey(key: "ArrowDown", code: "ArrowDown", keyCode: 40, location: 0)
+        case UIKeyCommand.inputLeftArrow:
+            return CraftDOMKey(key: "ArrowLeft", code: "ArrowLeft", keyCode: 37, location: 0)
+        case UIKeyCommand.inputRightArrow:
+            return CraftDOMKey(key: "ArrowRight", code: "ArrowRight", keyCode: 39, location: 0)
+        case UIKeyCommand.inputEscape:
+            return CraftDOMKey(key: "Escape", code: "Escape", keyCode: 27, location: 0)
+        case "\t":
+            return CraftDOMKey(key: "Tab", code: "Tab", keyCode: 9, location: 0)
+        default:
+            break
+        }
+
+        guard input.unicodeScalars.count == 1, let scalar = input.unicodeScalars.first else { return nil }
+        let v = Int(scalar.value)
+
+        if v >= 97 && v <= 122 {
+            let upper = input.uppercased()
+            return CraftDOMKey(key: shift ? upper : input, code: "Key" + upper, keyCode: v - 32, location: 0)
+        }
+        if v >= 48 && v <= 57 {
+            let digit = v - 48
+            let key = shift ? String(shiftedDigits[digit]) : input
+            return CraftDOMKey(key: key, code: "Digit\(digit)", keyCode: v, location: 0)
+        }
+        if let sym = symbolTable[input] {
+            return CraftDOMKey(key: shift ? sym.shifted : input, code: sym.code, keyCode: sym.keyCode, location: 0)
+        }
+        return nil
+    }
+}
+
+// MARK: - WKWebView subclass: dukungan keyboard fisik
+
+/// WKWebView yang selalu boleh menjadi first responder dan meneruskan tombol fisik
+/// (Bluetooth keyboard) ke pengendali di view controller.
 final class CraftWebView: WKWebView {
+    /// Menerima tombol fisik; mengembalikan himpunan tombol yang TIDAK ditangani (diteruskan ke super).
+    var pressForwarder: ((_ presses: Set<UIPress>, _ isDown: Bool) -> Set<UIPress>)?
+    var onDidResignFirstResponder: (() -> Void)?
+
     override var canBecomeFirstResponder: Bool { return true }
 
+    // Jangan jadi target sistem fokus UIKit (cegah panah / Tab memindahkan fokus UIKit)
+    override var canBecomeFocused: Bool { return false }
+
+    override func resignFirstResponder() -> Bool {
+        let result = super.resignFirstResponder()
+        onDidResignFirstResponder?()
+        return result
+    }
+
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        super.pressesBegan(presses, with: event)
+        let remaining = pressForwarder?(presses, true) ?? presses
+        if !remaining.isEmpty { super.pressesBegan(remaining, with: event) }
     }
 
     override func pressesChanged(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
@@ -18,37 +428,83 @@ final class CraftWebView: WKWebView {
     }
 
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        super.pressesEnded(presses, with: event)
+        let remaining = pressForwarder?(presses, false) ?? presses
+        if !remaining.isEmpty { super.pressesEnded(remaining, with: event) }
     }
 
     override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        super.pressesCancelled(presses, with: event)
+        let remaining = pressForwarder?(presses, false) ?? presses
+        if !remaining.isEmpty { super.pressesCancelled(remaining, with: event) }
     }
 }
+
+// MARK: - View controller
 
 final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WKUIDelegate, WKNavigationDelegate, UIGestureRecognizerDelegate, UIDocumentPickerDelegate {
     private var webView: CraftWebView!
     private var server: LocalAssetServer?
+    private var schemeHandler: CraftBundleSchemeHandler?
     private var currentPort: UInt16?
     private var urlObservation: NSKeyValueObservation?
 
     private var didInitialLoad = false
     private var connectRetryCount = 0
+    private var didShowLoadError = false
+
+    // Keyboard
+    private var isTextInputFocused = false
+    private var heldKeyCodes = Set<Int>()
+    private var recentKeyCommandAt: [String: CFTimeInterval] = [:]
 
     // Import file: completion dari runOpenPanel ditahan sampai picker selesai atau dibatalkan
     private var openPanelCompletion: (([URL]?) -> Void)?
+    // Export file: folder sementara yang dibersihkan setelah picker selesai
+    private var pendingExportDirectory: URL?
 
     // Tipe file yang bisa dipilih dari Files / iCloud Drive / Photos
-    private static let importContentTypes: [UTType] = [.item, .image, .svg, .json, .data]
+    private static let importContentTypes: [UTType] = {
+        var types: [UTType] = [.item, .data, .image, .svg, .json, .png, .jpeg, .gif]
+        for ext in ["anicraft", "fla", "xfl", "svg", "json", "png", "jpg", "jpeg", "gif"] {
+            if let type = UTType(filenameExtension: ext) { types.append(type) }
+        }
+        return types
+    }()
 
-    // Roda mouse / trackpad -> zoom kanvas (hanya gulir tidak langsung, tanpa sentuhan jari)
+    /// Skema kustom aktif? (Info.plist CraftUseCustomScheme, atau bundle ID AniCraft)
+    private static var usesCustomScheme: Bool {
+        if let flag = Bundle.main.object(forInfoDictionaryKey: "CraftUseCustomScheme") as? Bool, flag {
+            return true
+        }
+        return (Bundle.main.bundleIdentifier ?? "").hasPrefix("com.storytold.anicraft")
+    }
+
+    // Roda mouse / trackpad (gulir tidak langsung, tanpa sentuhan jari) -> WheelEvent
     private lazy var mouseScrollPan: UIPanGestureRecognizer = {
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handleMouseScroll(_:)))
         pan.allowedScrollTypesMask = [.continuous, .discrete]
-        pan.maximumNumberOfTouches = 0
+        pan.allowedTouchTypes = []          // hanya event gulir, bukan sentuhan jari / Pencil
         pan.cancelsTouchesInView = false
         pan.delegate = self
         return pan
+    }()
+
+    // Cubit trackpad -> zoom
+    private lazy var trackpadPinch: UIPinchGestureRecognizer = {
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handleTrackpadPinch(_:)))
+        pinch.cancelsTouchesInView = false
+        pinch.delegate = self
+        return pinch
+    }()
+
+    // Klik kanan mouse / trackpad (secondary click)
+    private lazy var secondaryClickTap: UITapGestureRecognizer = {
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleSecondaryClick(_:)))
+        tap.buttonMaskRequired = .secondary
+        tap.numberOfTapsRequired = 1
+        tap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        tap.cancelsTouchesInView = false
+        tap.delegate = self
+        return tap
     }()
 
     private enum Keys {
@@ -57,6 +513,10 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
     }
 
     override var prefersStatusBarHidden: Bool {
+        return true
+    }
+
+    override var prefersHomeIndicatorAutoHidden: Bool {
         return true
     }
 
@@ -88,16 +548,6 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
         focusWebViewForKeyboard()
     }
 
-    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        // Pastikan webView menerima tombol fisik walau fokus sempat hilang
-        if !webView.isFirstResponder { _ = webView.becomeFirstResponder() }
-        super.pressesBegan(presses, with: event)
-    }
-
-    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        super.pressesEnded(presses, with: event)
-    }
-
     deinit {
         NotificationCenter.default.removeObserver(self)
     }
@@ -111,47 +561,55 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
         config.defaultWebpagePreferences.preferredContentMode = .desktop
         config.defaultWebpagePreferences.allowsContentJavaScript = true
 
+        // Skema kustom app://localhost/ (harus didaftarkan SEBELUM WKWebView dibuat)
+        if Self.usesCustomScheme {
+            let wwwURL = Bundle.main.url(forResource: "www", withExtension: nil)
+                ?? Bundle.main.resourceURL?.appendingPathComponent("www")
+            if let wwwURL = wwwURL {
+                let handler = CraftBundleSchemeHandler(rootDirectory: wwwURL)
+                config.setURLSchemeHandler(handler, forURLScheme: CraftBundleSchemeHandler.scheme)
+                schemeHandler = handler
+            }
+        }
+
         let contentController = WKUserContentController()
         contentController.add(self, name: "craftSaveFile")
+        contentController.add(self, name: "craftInputFocus")
 
-        let bridgeScript = WKUserScript(
+        // Jembatan desktop: ekspor file (blob/<a download>), showSaveFilePicker, toolbar bantu
+        contentController.addUserScript(WKUserScript(
             source: Self.injectedDesktopBridgeJS,
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
-        )
-        contentController.addUserScript(bridgeScript)
+        ))
 
         // Auto-focus <canvas> untuk keyboard eksternal
-        let focusScript = WKUserScript(
+        contentController.addUserScript(WKUserScript(
             source: Self.keyboardFocusJS,
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true
-        )
-        contentController.addUserScript(focusScript)
+        ))
 
         // Import file: polyfill window.showOpenFilePicker -> <input type="file"> (dialog Files iPad)
-        let openPickerScript = WKUserScript(
+        contentController.addUserScript(WKUserScript(
             source: Self.openFilePickerPolyfillJS,
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
-        )
-        contentController.addUserScript(openPickerScript)
+        ))
 
-        // Input: jembatan roda mouse -> zoom, dan jembatan stylus (pen) -> MouseEvent
-        let inputBridgeScript = WKUserScript(
-            source: Self.wheelAndPenBridgeJS,
+        // Input: keyboard fisik, roda mouse / cubit trackpad -> WheelEvent, klik kanan, stylus
+        contentController.addUserScript(WKUserScript(
+            source: Self.inputBridgeJS,
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
-        )
-        contentController.addUserScript(inputBridgeScript)
+        ))
 
-        // Stylus: tidak memicu seleksi teks / kaca pembesar iPadOS
-        let stylusCSSScript = WKUserScript(
+        // Stylus / sentuhan: tanpa seleksi teks, callout, atau gestur sentuh bawaan
+        contentController.addUserScript(WKUserScript(
             source: Self.stylusCSSJS,
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true
-        )
-        contentController.addUserScript(stylusCSSScript)
+        ))
 
         config.userContentController = contentController
 
@@ -166,6 +624,8 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
         webView.backgroundColor = view.backgroundColor
         webView.scrollView.backgroundColor = view.backgroundColor
         webView.scrollView.contentInsetAdjustmentBehavior = .never
+
+        // Matikan scroll & bounce bawaan: layar tidak ikut bergeser saat mouse di-scroll
         webView.scrollView.bounces = false
         webView.scrollView.alwaysBounceVertical = false
         webView.scrollView.alwaysBounceHorizontal = false
@@ -178,7 +638,7 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
         webView.allowsBackForwardNavigationGestures = false
         webView.allowsLinkPreview = false
 
-        // Present as Desktop macOS Safari so eframe/egui uses full desktop layout & shortcuts
+        // Tampil sebagai Safari desktop macOS supaya eframe/egui memakai layout & shortcut desktop penuh
         webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"
 
         view.addSubview(webView)
@@ -189,6 +649,16 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
             webView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
 
+        // Keyboard fisik: tombol yang sampai ke web view diteruskan ke JavaScript
+        webView.pressForwarder = { [weak self] presses, isDown in
+            guard let self = self else { return presses }
+            return self.forwardPresses(presses, isDown: isDown)
+        }
+        // Fokus berpindah dari web view -> kembalikan (kecuali ada alert / picker yang tampil)
+        webView.onDidResignFirstResponder = { [weak self] in
+            self?.refocusIfIdle()
+        }
+
         // Setiap sentuhan -> pastikan webView jadi first responder (tanpa mengganggu touch ke canvas)
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleAnyTouch))
         tap.cancelsTouchesInView = false
@@ -197,8 +667,10 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
         tap.delegate = self
         webView.addGestureRecognizer(tap)
 
-        // Roda mouse / trackpad -> zoom
+        // Roda mouse / trackpad, cubit trackpad, klik kanan
         webView.addGestureRecognizer(mouseScrollPan)
+        webView.addGestureRecognizer(trackpadPinch)
+        webView.addGestureRecognizer(secondaryClickTap)
 
         // Simpan rute aktif terakhir setiap kali URL berubah (termasuk perubahan #hash)
         urlObservation = webView.observe(\.url, options: [.new]) { [weak self] _, _ in
@@ -216,12 +688,19 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
                        name: UIApplication.didEnterBackgroundNotification, object: nil)
         nc.addObserver(self, selector: #selector(appDidReceiveMemoryWarning),
                        name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+        nc.addObserver(self, selector: #selector(windowDidBecomeKey),
+                       name: UIWindow.didBecomeKeyNotification, object: nil)
     }
 
-    // MARK: - Keyboard focus helpers
+    // MARK: - Fokus keyboard
 
     @objc private func handleAnyTouch() {
         focusWebViewForKeyboard()
+    }
+
+    @objc private func windowDidBecomeKey() {
+        focusWebViewForKeyboard()
+        focusCanvasViaJS()
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
@@ -229,18 +708,206 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
         return true
     }
 
+    /// Paksa WKWebView menjadi first responder. Keyboard virtual TIDAK muncul karena tidak ada
+    /// elemen teks yang fokus; ia baru muncul bila halaman memfokuskan <input> / <textarea>.
     private func focusWebViewForKeyboard() {
-        guard let webView = webView else { return }
-        DispatchQueue.main.async {
-            if webView.window != nil && !webView.isFirstResponder {
-                _ = webView.becomeFirstResponder()
-            }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let webView = self.webView, webView.window != nil else { return }
+            if !webView.isFirstResponder { _ = webView.becomeFirstResponder() }
         }
     }
 
     private func focusCanvasViaJS() {
         let js = "if (window.__craftFocusCanvas) { window.__craftFocusCanvas(); }"
         webView?.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    /// Dipanggil saat web view melepas first responder.
+    private func refocusIfIdle() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.presentedViewController == nil, self.view.window != nil else { return }
+            self.focusWebViewForKeyboard()
+        }
+    }
+
+    /// Setelah alert / picker ditutup.
+    private func refocusSoon() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self = self, self.presentedViewController == nil else { return }
+            self.focusWebViewForKeyboard()
+            self.focusCanvasViaJS()
+        }
+    }
+
+    private func setTextInputFocused(_ typing: Bool) {
+        isTextInputFocused = typing
+        // Mengetik di <input>/<textarea> -> web view harus first responder agar teks (dan keyboard
+        // virtual, bila perlu) masuk ke elemen itu. Tidak mengetik -> kembali ke mode tombol pintasan.
+        focusWebViewForKeyboard()
+    }
+
+    // MARK: - Keyboard fisik: pressesBegan / pressesEnded
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        // Pastikan webView menerima tombol fisik walau fokus sempat hilang
+        if !webView.isFirstResponder { _ = webView.becomeFirstResponder() }
+        let remaining = forwardPresses(presses, isDown: true)
+        if !remaining.isEmpty { super.pressesBegan(remaining, with: event) }
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let remaining = forwardPresses(presses, isDown: false)
+        if !remaining.isEmpty { super.pressesEnded(remaining, with: event) }
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let remaining = forwardPresses(presses, isDown: false)
+        if !remaining.isEmpty { super.pressesCancelled(remaining, with: event) }
+    }
+
+    /// Meneruskan tombol fisik ke event JS keydown / keyup. Mengembalikan tombol yang tidak ditangani.
+    private func forwardPresses(_ presses: Set<UIPress>, isDown: Bool) -> Set<UIPress> {
+        var unhandled = Set<UIPress>()
+
+        for press in presses {
+            guard let key = press.key, let info = CraftKeyMap.info(for: key) else {
+                unhandled.insert(press)
+                continue
+            }
+            let hid = Int(key.keyCode.rawValue)
+            let flags = key.modifierFlags
+
+            if isDown {
+                // Sedang mengetik di <input>/<textarea>: biarkan WebKit menanganinya
+                if isTextInputFocused {
+                    unhandled.insert(press)
+                    continue
+                }
+                // Tombol ini baru saja dikirim lewat UIKeyCommand: jangan kirim dobel
+                if let t = recentKeyCommandAt[info.code], CACurrentMediaTime() - t < 0.15 {
+                    continue
+                }
+                let isRepeat = !heldKeyCodes.insert(hid).inserted
+                sendKey(type: "keydown", info: info, flags: flags, isRepeat: isRepeat)
+            } else {
+                if heldKeyCodes.contains(hid) {
+                    heldKeyCodes.remove(hid)
+                    sendKey(type: "keyup", info: info, flags: flags, isRepeat: false)
+                } else if isTextInputFocused {
+                    unhandled.insert(press)
+                }
+                // else: tombol sudah ditangani UIKeyCommand (tap = keydown + keyup), abaikan
+            }
+        }
+        return unhandled
+    }
+
+    private func sendKey(type: String, info: CraftDOMKey, flags: UIKeyModifierFlags, isRepeat: Bool) {
+        guard let webView = webView else { return }
+        let args: [String: Any] = [
+            "type": type,
+            "key": info.key,
+            "code": info.code,
+            "keyCode": info.keyCode,
+            "location": info.location,
+            "ctrl": flags.contains(.control),
+            "shift": flags.contains(.shift),
+            "alt": flags.contains(.alternate),
+            "meta": flags.contains(.command),
+            "isRepeat": isRepeat
+        ]
+        webView.callAsyncJavaScript(
+            "if (window.__craftKey) { window.__craftKey(type, key, code, keyCode, location, ctrl, shift, alt, meta, isRepeat); }",
+            arguments: args,
+            in: nil,
+            in: .page,
+            completionHandler: nil
+        )
+    }
+
+    private func releaseAllHeldKeys() {
+        heldKeyCodes.removeAll()
+        webView?.evaluateJavaScript("if (window.__craftReleaseKeys) { window.__craftReleaseKeys(); }", completionHandler: nil)
+    }
+
+    // MARK: - Keyboard fisik: UIKeyCommand (kombinasi Ctrl / Cmd / Alt / Shift, huruf, panah)
+
+    /// Dibuat sekali. Prioritas atas perilaku sistem (iOS 15+) supaya Cmd+Z, Ctrl+K, panah, Tab, dll.
+    /// tidak dibajak sistem iPadOS. Cmd/Ctrl+V sengaja tidak didaftarkan agar tempel native tetap jalan.
+    private lazy var hardwareKeyCommands: [UIKeyCommand] = buildKeyCommands()
+
+    override var keyCommands: [UIKeyCommand]? {
+        // Saat mengetik di <input>/<textarea> semua tombol dibiarkan native
+        if isTextInputFocused { return nil }
+        return hardwareKeyCommands
+    }
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(handleKeyCommand(_:)) {
+            return !isTextInputFocused
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    private func buildKeyCommands() -> [UIKeyCommand] {
+        let action = #selector(handleKeyCommand(_:))
+        var commands: [UIKeyCommand] = []
+
+        func add(_ input: String, _ flags: UIKeyModifierFlags) {
+            let command = UIKeyCommand(input: input, modifierFlags: flags, action: action)
+            if #available(iOS 15.0, *) {
+                command.wantsPriorityOverSystemBehavior = true
+            }
+            commands.append(command)
+        }
+
+        let combos: [UIKeyModifierFlags] = [
+            [], [.shift],
+            [.control], [.command], [.alternate],
+            [.control, .shift], [.command, .shift], [.alternate, .shift],
+            [.control, .alternate], [.command, .alternate], [.control, .command]
+        ]
+
+        // Huruf, angka, tanda baca: termasuk shortcut alat V, A, P, Q, K, S, T, J
+        var textInputs = "abcdefghijklmnopqrstuvwxyz0123456789".map { String($0) }
+        textInputs += ["-", "=", "[", "]", "\\", ";", "'", ",", ".", "/", "`"]
+        for input in textInputs {
+            for flags in combos {
+                if input == "v" && (flags.contains(.command) || flags.contains(.control)) { continue }
+                add(input, flags)
+            }
+        }
+
+        // Panah: dengan semua kombinasi modifier
+        let arrows = [
+            UIKeyCommand.inputUpArrow, UIKeyCommand.inputDownArrow,
+            UIKeyCommand.inputLeftArrow, UIKeyCommand.inputRightArrow
+        ]
+        for input in arrows {
+            for flags in combos { add(input, flags) }
+        }
+
+        // Tab dan Escape (rawan dibajak sistem fokus UIKit)
+        add("\t", [])
+        add("\t", [.shift])
+        add(UIKeyCommand.inputEscape, [])
+
+        return commands
+    }
+
+    @objc private func handleKeyCommand(_ command: UIKeyCommand) {
+        guard !isTextInputFocused,
+              let input = command.input,
+              let info = CraftKeyMap.info(forCommandInput: input, flags: command.modifierFlags) else { return }
+
+        let flags = command.modifierFlags
+        recentKeyCommandAt[info.code] = CACurrentMediaTime()
+
+        // UIKeyCommand hanya memberi satu aksi (tanpa lepas tombol): kirim keydown lalu keyup
+        sendKey(type: "keydown", info: info, flags: flags, isRepeat: false)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
+            self?.sendKey(type: "keyup", info: info, flags: flags, isRepeat: false)
+        }
     }
 
     // MARK: - App state
@@ -257,6 +924,7 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
 
     @objc private func appWillResignActive() {
         saveLastRoute()
+        releaseAllHeldKeys()
     }
 
     @objc private func appDidEnterBackground() {
@@ -267,7 +935,7 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
         saveLastRoute()
     }
 
-    // MARK: - Local server + load (tunggal)
+    // MARK: - Muat halaman (skema kustom atau server lokal)
 
     /// Port stabil (tidak memakai hashValue Swift yang diacak di tiap peluncuran),
     /// sehingga origin http://127.0.0.1:PORT selalu sama dan IndexedDB/localStorage tidak "hilang".
@@ -288,6 +956,11 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
     }
 
     private func startLocalServerAndLoad() {
+        if Self.usesCustomScheme {
+            loadFromScheme()
+            return
+        }
+
         guard let wwwURL = Bundle.main.url(forResource: "www", withExtension: nil) else {
             showError("Missing bundled 'www' directory inside the app bundle.")
             return
@@ -306,6 +979,26 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
             case .failure(let error):
                 self.showError("Failed to start local Wasm server: \(error.localizedDescription)")
             }
+        }
+    }
+
+    /// Mode skema kustom: app://localhost/<rute terakhir>
+    private func loadFromScheme() {
+        DispatchQueue.main.async {
+            guard let handler = self.schemeHandler else {
+                self.showError("Missing bundled 'www' directory inside the app bundle.")
+                return
+            }
+
+            let saved = UserDefaults.standard.string(forKey: Keys.lastRelativeURL) ?? "/index.html"
+            var relative = saved.hasPrefix("/") ? saved : "/index.html"
+            // Rute tersimpan harus menunjuk ke file yang benar-benar ada di www
+            let pathOnly = URLComponents(string: relative)?.path ?? "/index.html"
+            if !handler.hasResource(atPath: pathOnly) { relative = "/index.html" }
+
+            let base = "\(CraftBundleSchemeHandler.scheme)://\(CraftBundleSchemeHandler.host)"
+            let url = URL(string: base + relative) ?? URL(string: base + "/index.html")!
+            self.webView.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy))
         }
     }
 
@@ -331,6 +1024,12 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
 
     // MARK: - WKNavigationDelegate
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        // Halaman baru: tidak ada elemen teks yang fokus
+        isTextInputFocused = false
+        heldKeyCodes.removeAll()
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         connectRetryCount = 0
         saveLastRoute()
@@ -338,6 +1037,14 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if Self.usesCustomScheme {
+            if !didShowLoadError {
+                didShowLoadError = true
+                showError("Failed to load app: \(error.localizedDescription)")
+            }
+            return
+        }
+
         let nsError = error as NSError
         // Server lokal bisa mati saat app disuspend iPadOS -> nyalakan ulang & muat rute terakhir
         if nsError.domain == NSURLErrorDomain,
@@ -354,6 +1061,8 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         if webView.url != nil {
             webView.reload()
+        } else if Self.usesCustomScheme {
+            loadFromScheme()
         } else if let port = currentPort {
             loadLastOrStartPage(port: port)
         } else {
@@ -368,23 +1077,56 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
         decisionHandler(.allow)
     }
 
-    // MARK: - Native File Export Bridge (Save to iPadOS Files App)
+    /// Link target=_blank / window.open: buka di Safari, bukan di dalam wrapper.
+    func webView(_ webView: WKWebView,
+                 createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction,
+                 windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = navigationAction.request.url, let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" || scheme == "mailto" {
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        }
+        return nil
+    }
+
+    // MARK: - WKScriptMessageHandler
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.name == "craftSaveFile",
-              let body = message.body as? [String: Any],
-              let filename = body["filename"] as? String,
-              let base64 = body["base64"] as? String,
+        switch message.name {
+        case "craftSaveFile":
+            handleSaveFile(message.body)
+        case "craftInputFocus":
+            if let body = message.body as? [String: Any], let typing = body["typing"] as? Bool {
+                setTextInputFocused(typing)
+            }
+        default:
+            break
+        }
+    }
+
+    // MARK: - Ekspor file native (simpan ke aplikasi Files iPadOS)
+
+    private func handleSaveFile(_ body: Any) {
+        guard let dict = body as? [String: Any],
+              let filename = dict["filename"] as? String,
+              let base64 = dict["base64"] as? String,
               let fileData = Data(base64Encoded: base64, options: .ignoreUnknownCharacters) else {
             return
         }
 
         let safeName = filename.isEmpty ? "Untitled" : (filename as NSString).lastPathComponent
-        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(safeName)
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("craft-export-\(UUID().uuidString)", isDirectory: true)
+        let tempURL = directory.appendingPathComponent(safeName)
 
         do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try fileData.write(to: tempURL, options: .atomic)
+            cleanupPendingExport()
+            pendingExportDirectory = directory
+
             let picker = UIDocumentPickerViewController(forExporting: [tempURL], asCopy: true)
+            picker.delegate = self
             picker.modalPresentationStyle = .formSheet
             topPresenter().present(picker, animated: true)
         } catch {
@@ -392,7 +1134,14 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
         }
     }
 
-    // MARK: - Import file: WKUIDelegate runOpenPanel -> UIDocumentPickerViewController (asCopy)
+    private func cleanupPendingExport() {
+        if let directory = pendingExportDirectory {
+            try? FileManager.default.removeItem(at: directory)
+            pendingExportDirectory = nil
+        }
+    }
+
+    // MARK: - Impor file: WKUIDelegate runOpenPanel -> UIDocumentPickerViewController (asCopy)
 
     @available(iOS 18.4, *)
     func webView(_ webView: WKWebView,
@@ -425,22 +1174,30 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        let handler = openPanelCompletion
-        openPanelCompletion = nil
-        handler?(urls)
+        if let handler = openPanelCompletion {
+            openPanelCompletion = nil
+            handler(urls)
+        } else {
+            cleanupPendingExport()
+        }
+        refocusSoon()
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-        let handler = openPanelCompletion
-        openPanelCompletion = nil
-        handler?(nil)
+        if let handler = openPanelCompletion {
+            openPanelCompletion = nil
+            handler(nil)
+        } else {
+            cleanupPendingExport()
+        }
+        refocusSoon()
     }
 
-    // MARK: - Roda mouse / trackpad -> zoom kanvas
+    // MARK: - Roda mouse / trackpad -> WheelEvent di <canvas>
 
     /// UIPanGestureRecognizer hanya menerima gulir tidak langsung (roda mouse / trackpad) karena
-    /// maximumNumberOfTouches = 0, sehingga jari & Apple Pencil tidak ikut terbaca di sini.
-    /// Delta dan posisi kursor diteruskan ke JavaScript sebagai WheelEvent ber-Ctrl.
+    /// allowedTouchTypes kosong, sehingga jari & Apple Pencil tidak ikut terbaca di sini.
+    /// Delta dan posisi kursor diteruskan ke JavaScript, yang membentuk WheelEvent di <canvas>.
     @objc private func handleMouseScroll(_ gr: UIPanGestureRecognizer) {
         guard let webView = webView else { return }
         let t = gr.translation(in: webView)
@@ -457,6 +1214,41 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
         webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
+    /// Cubit di trackpad -> zoom. Cubit dua jari di layar ditangani script sentuhan di halaman.
+    @objc private func handleTrackpadPinch(_ gr: UIPinchGestureRecognizer) {
+        guard let webView = webView else { return }
+        if gr.numberOfTouches >= 2 {
+            gr.scale = 1
+            return
+        }
+        guard gr.state == .changed else { return }
+
+        let ratio = Double(gr.scale)
+        gr.scale = 1
+        guard ratio > 0, ratio != 1 else { return }
+
+        let loc = gr.location(in: webView)
+        let r = String(format: "%.5f", ratio)
+        let px = String(format: "%.1f", Double(loc.x))
+        let py = String(format: "%.1f", Double(loc.y))
+        let js = "if (window.__craftNativePinch) { window.__craftNativePinch(\(r), \(px), \(py)); }"
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    // MARK: - Klik kanan (secondary click)
+
+    @objc private func handleSecondaryClick(_ gr: UITapGestureRecognizer) {
+        guard gr.state == .ended, let webView = webView else { return }
+        let loc = gr.location(in: webView)
+        let px = String(format: "%.1f", Double(loc.x))
+        let py = String(format: "%.1f", Double(loc.y))
+        // Tunda sedikit: bila WebKit sudah mengirim pointerdown button 2 sendiri, JS melewati kiriman ini
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            let js = "if (window.__craftSecondaryClick) { window.__craftSecondaryClick(\(px), \(py)); }"
+            self?.webView?.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
     // MARK: - WKUIDelegate (Native JS Alerts / Confirmations / Prompts)
 
     private func topPresenter() -> UIViewController {
@@ -469,30 +1261,44 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
 
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
         let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler() })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak self] _ in
+            completionHandler()
+            self?.refocusSoon()
+        })
         topPresenter().present(alert, animated: true)
     }
 
     func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
         let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(false) })
-        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler(true) })
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self] _ in
+            completionHandler(false)
+            self?.refocusSoon()
+        })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak self] _ in
+            completionHandler(true)
+            self?.refocusSoon()
+        })
         topPresenter().present(alert, animated: true)
     }
 
     func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
         let alert = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
         alert.addTextField { $0.text = defaultText }
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in completionHandler(nil) })
-        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self] _ in
+            completionHandler(nil)
+            self?.refocusSoon()
+        })
+        alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak self] _ in
             completionHandler(alert.textFields?.first?.text)
+            self?.refocusSoon()
         })
         topPresenter().present(alert, animated: true)
     }
 
     private func showError(_ text: String) {
         DispatchQueue.main.async {
-            let alert = UIAlertController(title: "Craft iPad Wrapper", message: text, preferredStyle: .alert)
+            let title = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String) ?? "Craft iPad Wrapper"
+            let alert = UIAlertController(title: title, message: text, preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: "OK", style: .default))
             self.topPresenter().present(alert, animated: true)
         }
@@ -631,101 +1437,275 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
     })();
     """#
 
-    // MARK: - Injected: Wheel (roda mouse -> zoom) + Stylus (Apple Pencil -> MouseEvent)
+    // MARK: - Injected: jembatan input (keyboard fisik, roda mouse, cubit trackpad, klik kanan, stylus)
 
-    private static let wheelAndPenBridgeJS = #"""
+    private static let inputBridgeJS = #"""
     (function() {
         if (window.__craftInputBridgeInstalled) return;
         window.__craftInputBridgeInstalled = true;
 
-        // ----- Lacak posisi kursor terakhir (untuk jembatan roda) -----
-        var lastX = -1, lastY = -1;
-        function track(e) { lastX = e.clientX; lastY = e.clientY; }
-        window.addEventListener("pointermove", track, { capture: true, passive: true });
-        window.addEventListener("mousemove", track, { capture: true, passive: true });
+        // ----- Opsi -----
+        // UA diset ke macOS, jadi egui memakai Cmd untuk shortcut. true: Ctrl+tombol juga dianggap Cmd+tombol.
+        var CTRL_AS_COMMAND = true;
+        // true: roda mouse selalu zoom (perilaku lama). false: roda mouse diteruskan apa adanya
+        // (pan / gulir), dan zoom lewat Ctrl/Cmd + roda atau cubit trackpad.
+        var SCROLL_ALWAYS_ZOOMS = false;
 
-        // ----- Roda native (trusted, tanpa Ctrl) diblokir: zoom datang dari jembatan native -----
-        // Mencegah zoom ganda bila WebKit juga mengirim wheel native untuk gulir yang sama.
-        window.addEventListener("wheel", function(e) {
-            if (!e.isTrusted || e.ctrlKey || e.metaKey) return;
-            e.preventDefault();
-            e.stopImmediatePropagation();
-        }, { capture: true, passive: false });
-
-        // Dipanggil dari Swift (UIPanGestureRecognizer): gulir -> WheelEvent ber-Ctrl di bawah kursor
-        window.__craftNativeScroll = function(dx, dy, x, y) {
-            var px = (x >= 0) ? x : lastX;
-            var py = (y >= 0) ? y : lastY;
-            if (px < 0 || py < 0) {
-                px = window.innerWidth / 2;
-                py = window.innerHeight / 2;
-            }
-            var target = document.elementFromPoint(px, py) || document.querySelector("canvas") || document.body;
-            if (!target) return;
-            target.dispatchEvent(new WheelEvent("wheel", {
-                deltaX: dx,
-                deltaY: dy,
-                deltaMode: 0,
-                ctrlKey: true,
-                metaKey: true,
-                clientX: px,
-                clientY: py,
-                bubbles: true,
-                cancelable: true,
-                view: window
-            }));
-        };
-
-        // ----- Stylus (Apple Pencil / pen): pointer pen -> MouseEvent sinkron -----
-        // Untuk aplikasi yang hanya mendengarkan mousedown/mousemove/mouseup.
-        var penTarget = null;
-
+        function nowMs() {
+            return (window.performance && performance.now) ? performance.now() : Date.now();
+        }
+        function canvasEl() { return document.querySelector("canvas"); }
         function isTextField(el) {
             if (!el) return false;
             var tag = (el.tagName || "").toUpperCase();
             return tag === "INPUT" || tag === "TEXTAREA" || el.isContentEditable === true;
         }
+        function isTyping() { return isTextField(document.activeElement); }
+
+        // ----- Pelacakan posisi kursor & status modifier -----
+        var lastX = -1, lastY = -1;
+        var nativeMods = { ctrl: false, shift: false, alt: false, meta: false };
+        var heldSynthetic = {};   // code -> { key, keyCode, location } untuk tombol hasil kiriman Swift
+
+        function readNative(e) {
+            if (!e.isTrusted) return;
+            nativeMods.ctrl = !!e.ctrlKey;
+            nativeMods.shift = !!e.shiftKey;
+            nativeMods.alt = !!e.altKey;
+            nativeMods.meta = !!e.metaKey;
+            if (typeof e.clientX === "number") { lastX = e.clientX; lastY = e.clientY; }
+        }
+        ["keydown", "keyup", "pointerdown", "pointermove", "pointerup", "mousedown", "mousemove", "mouseup"].forEach(function(t) {
+            window.addEventListener(t, readNative, { capture: true, passive: true });
+        });
+
+        function heldHas(a, b) { return !!(heldSynthetic[a] || heldSynthetic[b]); }
+        function currentMods() {
+            return {
+                ctrl: nativeMods.ctrl || heldHas("ControlLeft", "ControlRight"),
+                shift: nativeMods.shift || heldHas("ShiftLeft", "ShiftRight"),
+                alt: nativeMods.alt || heldHas("AltLeft", "AltRight"),
+                meta: nativeMods.meta || heldHas("MetaLeft", "MetaRight")
+            };
+        }
+
+        // ----- Keyboard: kirim KeyboardEvent ke <canvas> (bubbles -> document -> window) -----
+        function dispatchKey(type, key, code, keyCode, location, ctrl, shift, alt, meta, isRepeat) {
+            var target = canvasEl() || document.body || document.documentElement;
+            if (!target) return;
+            var ev = new KeyboardEvent(type, {
+                key: key, code: code, location: location || 0, repeat: !!isRepeat,
+                ctrlKey: !!ctrl, shiftKey: !!shift, altKey: !!alt, metaKey: !!meta,
+                bubbles: true, cancelable: true, composed: true, view: window
+            });
+            try {
+                Object.defineProperty(ev, "keyCode", { get: function() { return keyCode; } });
+                Object.defineProperty(ev, "which", { get: function() { return keyCode; } });
+            } catch (e) {}
+            target.dispatchEvent(ev);
+        }
+
+        var nativeKeyTs = {};   // "keydown:KeyK" -> waktu event native terakhir
+
+        // Event keyboard native (WebKit): jadikan satu sumber. Salin versi ternormalisasi (Ctrl -> juga Cmd),
+        // blok yang asli. Saat mengetik di <input>/<textarea> semuanya dibiarkan native.
+        function onNativeKey(e) {
+            if (!e.isTrusted) return;
+            nativeKeyTs[e.type + ":" + (e.code || "")] = nowMs();
+            if (isTyping()) return;
+
+            var k = (e.key || "").toLowerCase();
+            var clip = (e.ctrlKey || e.metaKey) && !e.altKey && (k === "c" || k === "v" || k === "x");
+            if (clip && e.metaKey) return;          // Cmd+C/V/X: biarkan native utuh (salin / tempel)
+
+            e.stopImmediatePropagation();
+            if (!clip) e.preventDefault();          // Ctrl+C/V/X: aksi bawaan (clipboard) tetap boleh jalan
+            dispatchKey(e.type, e.key, e.code, e.keyCode, e.location,
+                        e.ctrlKey, e.shiftKey, e.altKey,
+                        e.metaKey || (CTRL_AS_COMMAND && e.ctrlKey), e.repeat);
+        }
+        window.addEventListener("keydown", onNativeKey, { capture: true, passive: false });
+        window.addEventListener("keyup", onNativeKey, { capture: true, passive: false });
+
+        // Dipanggil dari Swift (pressesBegan / pressesEnded / UIKeyCommand). Dilewati bila WebKit sudah
+        // mengirim event yang sama secara native (mencegah dobel).
+        window.__craftKey = function(type, key, code, keyCode, location, ctrl, shift, alt, meta, isRepeat) {
+            if (isTyping()) return false;
+            var ts = nativeKeyTs[type + ":" + code];
+            if (ts && (nowMs() - ts) < 150) return false;
+
+            if (type === "keydown") {
+                heldSynthetic[code] = { key: key, keyCode: keyCode, location: location };
+            } else {
+                delete heldSynthetic[code];
+            }
+            dispatchKey(type, key, code, keyCode, location, ctrl, shift, alt,
+                        meta || (CTRL_AS_COMMAND && ctrl), isRepeat);
+            return true;
+        };
+
+        // Lepas semua tombol yang masih "tertekan" (fokus hilang / app ke latar belakang)
+        window.__craftReleaseKeys = function() {
+            Object.keys(heldSynthetic).forEach(function(code) {
+                var h = heldSynthetic[code];
+                dispatchKey("keyup", h.key, code, h.keyCode, h.location, false, false, false, false, false);
+            });
+            heldSynthetic = {};
+            nativeMods = { ctrl: false, shift: false, alt: false, meta: false };
+        };
+        window.addEventListener("blur", function() { window.__craftReleaseKeys(); });
+        document.addEventListener("visibilitychange", function() {
+            if (document.visibilityState !== "visible") window.__craftReleaseKeys();
+        });
+
+        // Tombol bantu di toolbar (Undo / Redo / Delete): tap keydown + keyup, Ctrl+Cmd bersama
+        window.__craftSynthTap = function(key, code, keyCode, cmd, shift) {
+            dispatchKey("keydown", key, code, keyCode, 0, cmd, shift, false, cmd, false);
+            setTimeout(function() {
+                dispatchKey("keyup", key, code, keyCode, 0, cmd, shift, false, cmd, false);
+            }, 20);
+        };
+
+        // ----- Pelacakan fokus <input>/<textarea> -> Swift (mode tombol pintasan vs mengetik) -----
+        var lastTyping = false;
+        function notifyTyping() {
+            var t = isTyping();
+            if (t === lastTyping) return;
+            lastTyping = t;
+            try {
+                window.webkit.messageHandlers.craftInputFocus.postMessage({ typing: t });
+            } catch (e) {}
+        }
+        document.addEventListener("focusin", notifyTyping, true);
+        document.addEventListener("focusout", function() { setTimeout(notifyTyping, 0); }, true);
+
+        // ----- Roda mouse & cubit trackpad -> WheelEvent di <canvas> -----
+        var lastNativeZoomWheel = 0;
+
+        // Wheel native tanpa Ctrl/Cmd diblokir: gulir datang dari jembatan native (Swift) sehingga tidak dobel.
+        window.addEventListener("wheel", function(e) {
+            if (!e.isTrusted) return;
+            if (e.ctrlKey || e.metaKey) { lastNativeZoomWheel = nowMs(); return; }
+            e.preventDefault();
+            e.stopImmediatePropagation();
+        }, { capture: true, passive: false });
+
+        function emitWheel(dx, dy, x, y, o) {
+            // WebKit sudah mengirim zoom (Ctrl+wheel) sendiri barusan: jangan dobel
+            if ((o.ctrl || o.meta) && (nowMs() - lastNativeZoomWheel) < 150) return;
+
+            var px = (x >= 0) ? x : lastX;
+            var py = (y >= 0) ? y : lastY;
+            if (px < 0 || py < 0) { px = window.innerWidth / 2; py = window.innerHeight / 2; }
+
+            var target = canvasEl() || document.elementFromPoint(px, py) || document.body;
+            if (!target) return;
+            target.dispatchEvent(new WheelEvent("wheel", {
+                deltaX: dx, deltaY: dy, deltaMode: 0,
+                ctrlKey: !!o.ctrl, metaKey: !!o.meta, altKey: !!o.alt, shiftKey: !!o.shift,
+                clientX: px, clientY: py,
+                bubbles: true, cancelable: true, composed: true, view: window
+            }));
+        }
+
+        // Dari UIPanGestureRecognizer (roda mouse / gulir dua jari di trackpad)
+        window.__craftNativeScroll = function(dx, dy, x, y) {
+            var m = currentMods();
+            var zoomLike = SCROLL_ALWAYS_ZOOMS || m.ctrl || m.meta;
+            emitWheel(dx, dy, x, y, { ctrl: zoomLike, meta: zoomLike, alt: m.alt, shift: m.shift });
+        };
+
+        // Dari UIPinchGestureRecognizer (cubit trackpad). ratio = perubahan skala sejak event terakhir.
+        // eframe memperlakukan ctrl+wheel "palsu" sebagai pinch dengan faktor exp(0.01 * -deltaY).
+        window.__craftNativePinch = function(ratio, x, y) {
+            if (!(ratio > 0)) return;
+            emitWheel(0, -100 * Math.log(ratio), x, y, { ctrl: true, meta: false, alt: false, shift: false });
+        };
+
+        // ----- Klik kanan -----
+        var lastNativeSecondary = 0;
+        function markSecondary(e) {
+            if (e.isTrusted && e.button === 2) lastNativeSecondary = nowMs();
+        }
+        window.addEventListener("pointerdown", markSecondary, true);
+        window.addEventListener("mousedown", markSecondary, true);
+
+        // Tidak ada menu pop-up / callout bawaan Safari; event tetap sampai ke aplikasi
+        window.addEventListener("contextmenu", function(e) {
+            if (e.isTrusted) lastNativeSecondary = nowMs();
+            e.preventDefault();
+        }, { capture: true, passive: false });
+
+        // Dari Swift (UITapGestureRecognizer buttonMaskRequired = .secondary). Dipakai hanya bila WebKit
+        // tidak mengirim pointerdown button 2 / contextmenu sendiri.
+        window.__craftSecondaryClick = function(x, y) {
+            if ((nowMs() - lastNativeSecondary) < 700) return false;
+            var target = canvasEl() || document.elementFromPoint(x, y) || document.body;
+            if (!target) return false;
+            var m = currentMods();
+            var base = {
+                bubbles: true, cancelable: true, composed: true, view: window,
+                clientX: x, clientY: y, screenX: x, screenY: y,
+                button: 2, buttons: 2,
+                ctrlKey: m.ctrl, shiftKey: m.shift, altKey: m.alt, metaKey: m.meta
+            };
+            var ptr = { pointerId: 1, pointerType: "mouse", isPrimary: true };
+            function pe(type, extra) {
+                var o = {};
+                for (var k in base) o[k] = base[k];
+                for (var p in ptr) o[p] = ptr[p];
+                for (var q in extra) o[q] = extra[q];
+                return new PointerEvent(type, o);
+            }
+            function me(type, extra) {
+                var o = {};
+                for (var k in base) o[k] = base[k];
+                for (var q in extra) o[q] = extra[q];
+                return new MouseEvent(type, o);
+            }
+            target.dispatchEvent(pe("pointerdown", {}));
+            target.dispatchEvent(me("mousedown", {}));
+            target.dispatchEvent(me("contextmenu", {}));
+            setTimeout(function() {
+                target.dispatchEvent(pe("pointerup", { buttons: 0 }));
+                target.dispatchEvent(me("mouseup", { buttons: 0 }));
+            }, 30);
+            return true;
+        };
+
+        // ----- Stylus (Apple Pencil): PointerEvent tetap sampai ke aplikasi; MouseEvent ikut dikirim -----
+        // untuk aplikasi yang hanya mendengarkan mousedown / mousemove / mouseup.
+        var penTarget = null;
 
         function mouseInit(e, buttons) {
             return {
-                bubbles: true,
-                cancelable: true,
-                composed: true,
-                view: window,
-                clientX: e.clientX,
-                clientY: e.clientY,
-                screenX: e.screenX,
-                screenY: e.screenY,
-                button: 0,
-                buttons: buttons,
-                detail: 1
+                bubbles: true, cancelable: true, composed: true, view: window,
+                clientX: e.clientX, clientY: e.clientY, screenX: e.screenX, screenY: e.screenY,
+                button: 0, buttons: buttons, detail: 1,
+                ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, altKey: e.altKey, metaKey: e.metaKey
             };
         }
 
         window.addEventListener("pointerdown", function(e) {
-            if (e.pointerType !== "pen" || e.button > 0) return;
+            if (!e.isTrusted || e.pointerType !== "pen" || e.button > 0) return;
             var t = document.elementFromPoint(e.clientX, e.clientY) || document.body;
-            if (!t || isTextField(t)) return;   // input teks tetap memakai perilaku native
+            if (!t || isTextField(t)) return;      // input teks tetap memakai perilaku native
 
-            // preventDefault mencegah mouse kompatibilitas ganda dan seleksi teks
+            // preventDefault mencegah mouse kompatibilitas ganda dan seleksi teks.
+            // Tanpa stopPropagation: PointerEvent tetap sampai ke aplikasi.
             e.preventDefault();
-            e.stopImmediatePropagation();
             penTarget = t;
             if (window.__craftFocusCanvas) window.__craftFocusCanvas();
             t.dispatchEvent(new MouseEvent("mousedown", mouseInit(e, 1)));
         }, true);
 
         window.addEventListener("pointermove", function(e) {
-            if (e.pointerType !== "pen" || !penTarget) return;
-            e.preventDefault();
-            e.stopImmediatePropagation();
+            if (!e.isTrusted || e.pointerType !== "pen" || !penTarget) return;
             penTarget.dispatchEvent(new MouseEvent("mousemove", mouseInit(e, 1)));
         }, true);
 
         function endPen(e) {
-            if (e.pointerType !== "pen" || !penTarget) return;
-            e.preventDefault();
-            e.stopImmediatePropagation();
+            if (!e.isTrusted || e.pointerType !== "pen" || !penTarget) return;
             var t = penTarget;
             penTarget = null;
             t.dispatchEvent(new MouseEvent("mouseup", mouseInit(e, 0)));
@@ -735,7 +1715,7 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
     })();
     """#
 
-    // MARK: - Injected: Stylus CSS (touch-action & seleksi)
+    // MARK: - Injected: Stylus / sentuhan CSS (touch-action, seleksi, callout)
 
     private static let stylusCSSJS = #"""
     (function() {
@@ -743,17 +1723,19 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
         var s = document.createElement("style");
         s.id = "craft-stylus-css";
         s.textContent =
-            "body, canvas, svg { touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }" +
+            "html, body, canvas, svg { touch-action: none; -webkit-user-select: none; user-select: none;" +
+            " -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }" +
+            " canvas { outline: none; }" +
             " input, textarea, [contenteditable=\"true\"] { -webkit-user-select: text; user-select: text; }";
         (document.head || document.documentElement).appendChild(s);
     })();
     """#
 
-    // MARK: - Injected iPadOS Desktop Bridge (File Saving + Touch/Pencil Ergonomics)
+    // MARK: - Injected iPadOS Desktop Bridge (ekspor file + toolbar bantu sentuh / Pencil)
 
     private static let injectedDesktopBridgeJS = #"""
     (function() {
-        // 1. Helper to convert a Blob to Base64 and send to Swift's UIDocumentPickerViewController
+        // 1. Ubah Blob menjadi Base64 lalu kirim ke Swift (UIDocumentPickerViewController -> aplikasi Files)
         function sendBlobToNativeFiles(blob, filename) {
             const reader = new FileReader();
             reader.onloadend = function() {
@@ -770,23 +1752,42 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
             reader.readAsDataURL(blob);
         }
 
-        // 2. Intercept <a download="filename" href="blob:..."> clicks used by rfd / eframe on WebAssembly
+        // 2. Tangkap <a download="nama" href="blob:..."> yang dipakai rfd / eframe di WebAssembly
+        //    (.anicraft, .gif, .png, .svg, .json, ...), baik lewat a.click() maupun klik biasa.
         const originalClick = HTMLAnchorElement.prototype.click;
+
+        function handleDownloadAnchor(a) {
+            if (!a || a.__craftBypass) return false;
+            const href = a.href || "";
+            if (!a.hasAttribute("download")) return false;
+            if (!(href.startsWith("blob:") || href.startsWith("data:"))) return false;
+
+            const fname = a.getAttribute("download") || "document";
+            fetch(href)
+                .then(function(r) { return r.blob(); })
+                .then(function(blob) { sendBlobToNativeFiles(blob, fname); })
+                .catch(function() {
+                    a.__craftBypass = true;
+                    try { originalClick.call(a); } finally { a.__craftBypass = false; }
+                });
+            return true;
+        }
+
         HTMLAnchorElement.prototype.click = function() {
-            const hasDownload = this.hasAttribute("download") || Boolean(this.download);
-            const href = this.href || "";
-            if (hasDownload && (href.startsWith("blob:") || href.startsWith("data:"))) {
-                const fname = this.getAttribute("download") || this.download || "document";
-                fetch(href)
-                    .then(r => r.blob())
-                    .then(blob => sendBlobToNativeFiles(blob, fname))
-                    .catch(() => originalClick.apply(this, arguments));
-                return;
-            }
+            if (handleDownloadAnchor(this)) return;
             return originalClick.apply(this, arguments);
         };
 
-        // 3. Polyfill window.showSaveFilePicker so apps using File System Access API save cleanly to iPadOS Files
+        document.addEventListener("click", function(e) {
+            const a = (e.target && e.target.closest) ? e.target.closest("a") : null;
+            if (a && handleDownloadAnchor(a)) {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+            }
+        }, true);
+
+        // 3. Polyfill window.showSaveFilePicker agar aplikasi yang memakai File System Access API
+        //    menyimpan lewat aplikasi Files iPadOS
         if (!window.showSaveFilePicker) {
             window.showSaveFilePicker = async function(options) {
                 const suggestedName = (options && options.suggestedName) ? options.suggestedName : "document";
@@ -812,7 +1813,7 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
             };
         }
 
-        // 4. Lock viewport & add optional floating Touch Helper for right-click & on-screen keyboard
+        // 4. Kunci viewport + toolbar bantu (Undo / Redo / Delete / Right-Click / Keyboard / Reload)
         window.addEventListener("DOMContentLoaded", function() {
             let meta = document.querySelector('meta[name="viewport"]');
             if (!meta) {
@@ -887,19 +1888,20 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
                 toastTimer = setTimeout(function() { toast.style.opacity = "0"; }, 650);
             }
 
+            // Kirim tombol pintasan lewat jembatan input (satu kali keydown + keyup di <canvas>)
             function sendKeyShortcut(key, code, keyCode, ctrlOrCmd, shift) {
+                if (window.__craftSynthTap) {
+                    window.__craftSynthTap(key, code, keyCode, Boolean(ctrlOrCmd), Boolean(shift));
+                    return;
+                }
                 const opts = {
                     key: key, code: code, keyCode: keyCode, which: keyCode,
                     ctrlKey: Boolean(ctrlOrCmd), metaKey: Boolean(ctrlOrCmd), shiftKey: Boolean(shift),
                     bubbles: true, cancelable: true
                 };
-                const target = document.querySelector("canvas") || window;
+                const target = document.querySelector("canvas") || document.body;
                 target.dispatchEvent(new KeyboardEvent("keydown", opts));
-                window.dispatchEvent(new KeyboardEvent("keydown", opts));
-                setTimeout(function() {
-                    target.dispatchEvent(new KeyboardEvent("keyup", opts));
-                    window.dispatchEvent(new KeyboardEvent("keyup", opts));
-                }, 20);
+                setTimeout(function() { target.dispatchEvent(new KeyboardEvent("keyup", opts)); }, 20);
             }
 
             let isRightClickArmed = false;
@@ -912,7 +1914,7 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
                 <button id="craft-del-btn" class="helper-btn" title="Delete Selected">⌫</button>
                 <button id="craft-rc-btn" class="helper-btn" title="Tap then touch canvas to Right-Click">Right-Click</button>
                 <button id="craft-kb-btn" class="helper-btn" title="Toggle iPad On-Screen Keyboard">⌨️</button>
-                <button id="craft-reload-btn" class="helper-btn" title="Fetch Latest Cloud Update">🔄</button>
+                <button id="craft-reload-btn" class="helper-btn" title="Reload / Fetch Latest Cloud Update">🔄</button>
                 <button id="craft-toggle-btn" title="Tap to open tools, or drag to move">⚙️</button>
             `;
             document.body.appendChild(bar);
@@ -977,29 +1979,36 @@ final class CraftWebViewController: UIViewController, WKScriptMessageHandler, WK
                 if (isRightClickArmed) showToast("Tap canvas to Right-Click");
             });
 
+            // Keyboard virtual HANYA muncul lewat tombol ini (atau saat <input>/<textarea> diketuk)
             kbBtn.addEventListener("pointerdown", function(e) {
                 e.stopPropagation();
-                let input = document.querySelector("input, textarea");
+                let input = document.getElementById("craft-kb-input");
                 if (!input) {
                     input = document.createElement("input");
+                    input.id = "craft-kb-input";
                     input.type = "text";
                     input.style.cssText = "position:fixed;opacity:0;pointer-events:none;left:0;top:0;width:1px;height:1px;";
                     document.body.appendChild(input);
                 }
-                input.focus();
+                if (document.activeElement === input) {
+                    input.blur();
+                } else {
+                    input.focus();
+                }
             });
 
             reloadBtn.addEventListener("pointerdown", function(e) {
                 e.stopPropagation();
                 const title = (document.title || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-                if (navigator.onLine && title) {
+                // Mode server lokal (http://127.0.0.1): ambil update cloud. Mode app://localhost: muat ulang lokal.
+                if (location.protocol === "http:" && navigator.onLine && title) {
                     window.location.replace("https://milanista86.github.io/craft-ipad-apps/" + title + "/?ipa=1&v=" + Date.now());
                 } else {
                     window.location.reload();
                 }
             });
 
-            // Convert armed tap on canvas into a desktop right-click (button 2)
+            // Ubah ketukan "armed" di canvas menjadi klik kanan desktop (button 2)
             window.addEventListener("pointerdown", function(e) {
                 if (!isRightClickArmed) return;
                 if (bar.contains(e.target)) return;
